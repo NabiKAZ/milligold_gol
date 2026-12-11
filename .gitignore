@@ -1,0 +1,13 @@
+New Text Document.txt
+users.mjs
+.env
+.env.*
+stats.json
+stats.mock.json
+logs/
+logs-run/
+videos/
+*.log
+*.har
+.history/
+node_modules/

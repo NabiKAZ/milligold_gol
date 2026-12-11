@@ -1,0 +1,827 @@
+#!/usr/bin/env node
+// MilliGold Gol Ya Pooch game bot.
+// Automates gameplay, learns answers from server results, and stores video fingerprints.
+// Game: https://millicampaign.com/games/gol
+// Project: https://github.com/NabiKAZ/milligold_gol
+// Author: x.com/NabiKAZ
+// Channel: t.me/BotSorati
+
+import fs from "node:fs";
+import path from "node:path";
+import { clearLine, cursorTo } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { createHash, randomUUID } from "node:crypto";
+import chalk from "chalk";
+import yargs from "yargs";
+import { USERS } from "./users.mjs";
+import { CONFIG } from "./config.mjs";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const API_BASE = CONFIG.API_BASE;
+const STATS_FILE = path.join(__dirname, CONFIG.STATS_FILE || "stats.json");
+const LOG_DIR = path.join(__dirname, CONFIG.LOG_DIR || "logs");
+const RUN_LOG_DIR = path.join(__dirname, CONFIG.RUN_LOG_DIR || "logs-run");
+const ANSWERS_FILE = path.join(__dirname, CONFIG.ANSWERS_FILE || "known-answers.json");
+const VIDEO_DIR = path.join(__dirname, CONFIG.VIDEO_DIR || "videos");
+const dailyClaimAttempts = new Map();
+const LEVEL_STYLE = {
+  info: chalk.bold.cyan("[INFO] "),
+  success: chalk.bold.green("[OK]   "),
+  warn: chalk.bold.yellow("[WARN] "),
+  error: chalk.bold.red("[ERROR]"),
+};
+const LOG_TIME_FORMATTER = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Tehran",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+});
+
+export function videoContentFingerprint(content) {
+  return `sha256:${createHash("sha256").update(content).digest("hex")}`;
+}
+
+function formatBytes(bytes) {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+function createDownloadProgress(totalBytes) {
+  const knownTotal = Number.isFinite(totalBytes) && totalBytes > 0;
+  const width = 20;
+  const startedAt = performance.now();
+  let lastMark = -1;
+  let finished = false;
+
+  function render(bytes, final = false) {
+    if (finished) return;
+    if (!knownTotal && bytes < 1024 * 1024) {
+      if (final) finished = true;
+      return;
+    }
+    const mark = knownTotal
+      ? Math.floor(Math.min(bytes / totalBytes, 1) * 10)
+      : Math.floor(bytes / (10 * 1024 * 1024));
+    if (!final && mark === lastMark) return;
+    lastMark = mark;
+
+    if (knownTotal) {
+      const percent = Math.min(100, Math.floor((bytes / totalBytes) * 100));
+      const filled = Math.round((percent / 100) * width);
+      const bar = `${"=".repeat(filled)}${" ".repeat(width - filled)}`;
+      const speed = bytes / (1024 * 1024) / Math.max((performance.now() - startedAt) / 1000, 0.001);
+      const text = `video [${bar}] ${percent}% (${formatBytes(bytes)}/${formatBytes(totalBytes)}) ${speed.toFixed(2)} MiB/s`;
+      if (process.stdout.isTTY) {
+        process.stdout.write(`\r${chalk.cyan(text)}`);
+      } else {
+        console.log(text);
+      }
+    } else {
+      const speed = bytes / (1024 * 1024) / Math.max((performance.now() - startedAt) / 1000, 0.001);
+      const text = `video downloaded: ${formatBytes(bytes)} (${speed.toFixed(2)} MiB/s)`;
+      if (process.stdout.isTTY) {
+        process.stdout.write(`\r${chalk.cyan(text)}`);
+      } else {
+        console.log(text);
+      }
+    }
+
+    if (final) {
+      finished = true;
+      if (process.stdout.isTTY) process.stdout.write("\n");
+    }
+  }
+
+  return {
+    update: (bytes) => render(bytes),
+    finish: (bytes) => render(bytes, true),
+  };
+}
+
+export async function hashVideoContent(videoUrl, outputDir = VIDEO_DIR) {
+  const url = new URL(videoUrl);
+  if (
+    url.protocol !== "https:" ||
+    !(url.hostname === "arvanvod.ir" || url.hostname.endsWith(".arvanvod.ir"))
+  ) {
+    throw new Error("video URL is not on the expected HTTPS Arvan domain");
+  }
+
+  const response = await fetch(url, {
+    signal: AbortSignal.timeout(CONFIG.VIDEO_HASH_TIMEOUT_MS),
+  });
+  if (!response.ok) throw new Error(`video download failed: HTTP ${response.status}`);
+  const finalUrl = new URL(response.url);
+  if (
+    finalUrl.protocol !== "https:" ||
+    !(finalUrl.hostname === "arvanvod.ir" || finalUrl.hostname.endsWith(".arvanvod.ir"))
+  ) {
+    throw new Error("video redirected outside the expected HTTPS Arvan domain");
+  }
+  if (!response.body) throw new Error("video response has no body");
+
+  const maxBytes = CONFIG.VIDEO_HASH_MAX_BYTES;
+  const contentLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    await response.body.cancel();
+    throw new Error(`video exceeds the ${maxBytes}-byte hashing limit`);
+  }
+
+  const hash = createHash("sha256");
+  let bytes = 0;
+  const progress = createDownloadProgress(contentLength);
+  await fs.promises.mkdir(outputDir, { recursive: true });
+  const tempPath = path.join(outputDir, `.${randomUUID()}.part`);
+  let fileHandle;
+  let tempExists = false;
+  try {
+    fileHandle = await fs.promises.open(tempPath, "wx");
+    tempExists = true;
+    for await (const chunk of response.body) {
+      bytes += chunk.byteLength;
+      if (bytes > maxBytes) {
+        throw new Error(`video exceeds the ${maxBytes}-byte hashing limit`);
+      }
+      hash.update(chunk);
+      await fileHandle.writeFile(chunk);
+      progress.update(bytes);
+    }
+    progress.finish(bytes);
+    if (bytes === 0) throw new Error("video response is empty");
+
+    const digest = hash.digest("hex");
+    const fingerprint = `sha256:${digest}`;
+    const filePath = path.join(outputDir, `${digest}.mp4`);
+    await fileHandle.sync();
+    await fileHandle.close();
+    fileHandle = null;
+
+    try {
+      await fs.promises.link(tempPath, filePath);
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+    }
+    await fs.promises.unlink(tempPath);
+    tempExists = false;
+    return { fingerprint, bytes, filePath };
+  } finally {
+    progress.finish(bytes);
+    if (fileHandle) await fileHandle.close();
+    if (tempExists) {
+      try {
+        await fs.promises.unlink(tempPath);
+      } catch (error) {
+        if (error.code !== "ENOENT") throw error;
+      }
+    }
+  }
+}
+
+export class AnswerMemory {
+  constructor(file) {
+    this.file = file;
+  }
+
+  load() {
+    try {
+      const value = JSON.parse(fs.readFileSync(this.file, "utf8"));
+      if (value?.version === 2 && value.answers && typeof value.answers === "object") {
+        return value;
+      }
+      if (value?.version === 1 && value.answers && typeof value.answers === "object") {
+        return { version: 2, answers: {}, updatedAt: null, legacyUrlEntriesIgnored: true };
+      }
+      throw new Error(`invalid answer memory file: ${this.file}`);
+    } catch (error) {
+      if (error.code === "ENOENT") return { version: 2, answers: {}, updatedAt: null };
+      throw error;
+    }
+  }
+
+  find(fingerprint) {
+    if (!/^sha256:[a-f0-9]{64}$/.test(fingerprint)) return null;
+    const memory = this.load();
+    const found = memory.answers[fingerprint];
+    return found && (found.answer === "left" || found.answer === "right") ? found.answer : null;
+  }
+
+  remember(fingerprint, answer, metadata = {}) {
+    if (!/^sha256:[a-f0-9]{64}$/.test(fingerprint) || !["left", "right"].includes(answer)) {
+      return false;
+    }
+    const memory = this.load();
+    const previous = memory.answers[fingerprint];
+    const conflicts = previous?.answer && previous.answer !== answer;
+    memory.answers[fingerprint] = {
+      answer,
+      bytes: metadata.bytes ?? null,
+      currentStage: metadata.currentStage ?? null,
+      correctCount: Number(previous?.correctCount || 0) + 1,
+      conflictCount: Number(previous?.conflictCount || 0) + (conflicts ? 1 : 0),
+      firstSeenAt: previous?.firstSeenAt || new Date().toISOString(),
+      lastSeenAt: new Date().toISOString(),
+    };
+    memory.updatedAt = new Date().toISOString();
+    memory.version = 2;
+    delete memory.legacyUrlEntriesIgnored;
+    fs.mkdirSync(path.dirname(this.file), { recursive: true });
+    fs.writeFileSync(this.file, `${JSON.stringify(memory, null, 2)}\n`, "utf8");
+    return true;
+  }
+}
+
+const answerMemory = new AnswerMemory(ANSWERS_FILE);
+
+function parseArgs(argv) {
+  return yargs(argv)
+    .scriptName("bot")
+    .usage("$0 [options]\n\nAutomate MilliCampaign Gol Ya Pooch using configured accounts.")
+    .parserConfiguration({ "short-option-groups": false })
+    .option("user", { alias: "u", type: "string", describe: "User name or comma-separated names" })
+    .option("list-users", { alias: "lu", type: "boolean", default: false, describe: "List configured users" })
+    .option("check", { alias: "ck", type: "boolean", default: false, describe: "Check account state only" })
+    .option("stats", { alias: "st", type: "boolean", default: false, describe: "Print saved statistics" })
+    .option("status", { type: "boolean", default: false, describe: "Print account state and local statistics" })
+    .option("claim-daily", { type: "boolean", default: true, describe: "Automatically claim daily tickets (default)" })
+    .option("dry-run", { alias: "dr", type: "boolean", default: false, describe: "Get a video but do not submit an answer" })
+    .option("answer", {
+      choices: ["learn", "left", "right", "random", "alternate"],
+      default: "learn",
+      describe: "Answer strategy",
+    })
+    .option("max-stages", { type: "number", default: 0, describe: "Maximum stages to play (0 = unlimited)" })
+    .option("round-delay", {
+      type: "number",
+      default: CONFIG.ROUND_GAP_SECONDS,
+      describe: "Countdown seconds between completed rounds",
+    })
+    .option("watch", { alias: "w", type: "boolean", default: true, describe: "Keep polling (default)" })
+    .option("verbose", { alias: "v", type: "boolean", default: false, describe: "Save detailed API logs" })
+    .check((args) => {
+      if (!Number.isSafeInteger(args.maxStages) || args.maxStages < 0) {
+        throw new Error("--max-stages must be a non-negative integer.");
+      }
+      if (!Number.isSafeInteger(args.roundDelay) || args.roundDelay < 0 || args.roundDelay > 3600) {
+        throw new Error("--round-delay must be an integer from 0 to 3600.");
+      }
+      return true;
+    })
+    .strict()
+    .exitProcess(false)
+    .fail((message, error) => {
+      throw error || new Error(message);
+    })
+    .help()
+    .alias("help", "h")
+    .version("1.0.0")
+    .alias("version", "V")
+    .parseSync();
+}
+
+function ensureDir(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+}
+
+function timestamp() {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Tehran",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+}
+
+export function nextTehranMidnightMs(nowMs = Date.now()) {
+  const now = new Date(nowMs);
+  const parts = Object.fromEntries(
+    LOG_TIME_FORMATTER.formatToParts(now).map(({ type, value }) => [type, value])
+  );
+  const currentSecond = Math.floor(nowMs / 1000) * 1000;
+  const localAsUtc = Date.UTC(
+    Number(parts.year),
+    Number(parts.month) - 1,
+    Number(parts.day),
+    Number(parts.hour),
+    Number(parts.minute),
+    Number(parts.second)
+  );
+  const tehranOffset = localAsUtc - currentSecond;
+  return Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day) + 1) - tehranOffset;
+}
+
+function formatCountdown(milliseconds) {
+  const totalSeconds = Math.max(0, Math.ceil(milliseconds / 1000));
+  const days = Math.floor(totalSeconds / 86_400);
+  const hours = Math.floor((totalSeconds % 86_400) / 3_600);
+  const minutes = Math.floor((totalSeconds % 3_600) / 60);
+  const seconds = totalSeconds % 60;
+  const clock = [hours, minutes, seconds].map((n) => String(n).padStart(2, "0")).join(":");
+  return days ? `${days}d ${clock}` : clock;
+}
+
+function clock() {
+  return new Date().toISOString();
+}
+
+function formatLogTimestamp(date = new Date()) {
+  const parts = Object.fromEntries(
+    LOG_TIME_FORMATTER.formatToParts(date).map(({ type, value }) => [type, value])
+  );
+  return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}:${parts.second}.${String(date.getMilliseconds()).padStart(3, "0")}`;
+}
+
+function logFileTimestamp(date = new Date()) {
+  return formatLogTimestamp(date).replace(/[ :.]/g, "-");
+}
+
+function stripAnsi(value) {
+  return String(value).replace(/\u001B\[[0-9;]*m/g, "");
+}
+
+function runLog(userName, message, level = "info", scope = "user") {
+  ensureDir(RUN_LOG_DIR);
+  const tag = scope === "watch"
+    ? chalk.bold.magenta("[WATCH]")
+    : scope === "system"
+      ? chalk.bold.magenta("[SYSTEM]")
+      : chalk.bold.cyan(`[${userName}]`);
+  const line = `${chalk.gray(formatLogTimestamp())} ${LEVEL_STYLE[level] || LEVEL_STYLE.info} ${tag} ${message}`;
+  const file = path.join(RUN_LOG_DIR, `${logFileTimestamp()}__gol__run.log`);
+  fs.appendFileSync(file, `${stripAnsi(line)}\n`, "utf8");
+  console.log(line);
+}
+
+function printBanner() {
+  const gold = chalk.hex("#F6C453");
+  const width = 50;
+  const row = (content) => {
+    const padding = " ".repeat(Math.max(1, width - stripAnsi(content).length));
+    return `  ${gold("│")} ${content}${padding}${gold("│")}`;
+  };
+  console.log([
+    gold(`  ╭${"─".repeat(width + 1)}╮`),
+    row(chalk.bold.hex("#FFD166")("✦  روبات بازی گل یا پوچ میلی گلد  ✦")),
+    row(`${chalk.gray("سازنده:")} ${chalk.hex("#55DDE0")("x.com/NabiKAZ")}`),
+    row(`${chalk.gray("کانال:")} ${chalk.hex("#C084FC")("t.me/BotSorati")}`),
+    row(chalk.gray("github.com/NabiKAZ/milligold_gol")),
+    gold(`  ╰${"─".repeat(width + 1)}╯`),
+    "",
+  ].join("\n"));
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function countdown(userName, seconds, message) {
+  const header = `${chalk.gray(formatLogTimestamp())} ${LEVEL_STYLE.info} ${chalk.cyan(`[${userName}]`)} `;
+  for (let remaining = seconds; remaining > 0; remaining--) {
+    const line = `${header}${chalk.yellow(`⏳ ${message}: ${remaining} ثانیه`)}`;
+    if (process.stdout.isTTY) {
+      cursorTo(process.stdout, 0);
+      clearLine(process.stdout, 0);
+      process.stdout.write(line);
+    } else {
+      console.log(line);
+    }
+    await sleep(1000);
+  }
+  if (process.stdout.isTTY) {
+    cursorTo(process.stdout, 0);
+    clearLine(process.stdout, 0);
+  }
+  runLog(userName, `${message}؛ مکث تمام شد.`, "success");
+}
+
+async function turnCountdown(userName, seconds) {
+  await countdown(userName, seconds, "زمان تا دور بعد");
+}
+
+async function roundCountdown(userName, seconds) {
+  await countdown(userName, seconds, "زمان تا شروع راند بعد");
+}
+
+async function watchCountdown(targetMs, message, nonTtyIntervalMs = 60_000) {
+  const header = `${chalk.gray(formatLogTimestamp())} ${LEVEL_STYLE.info} ${chalk.magenta("[WATCH]")} `;
+  while (true) {
+    const remaining = targetMs - Date.now();
+    if (remaining <= 0) break;
+    const line = `${header}${chalk.yellow(`⏳ ${message}: ${formatCountdown(remaining)}`)}`;
+    if (process.stdout.isTTY) {
+      cursorTo(process.stdout, 0);
+      clearLine(process.stdout, 0);
+      process.stdout.write(line);
+      await sleep(Math.min(remaining, 1000));
+    } else {
+      runLog(null, `⏳ ${message}: ${formatCountdown(remaining)}`, "info", "watch");
+      await sleep(Math.min(remaining, nonTtyIntervalMs));
+    }
+  }
+  if (process.stdout.isTTY) {
+    cursorTo(process.stdout, 0);
+    clearLine(process.stdout, 0);
+  }
+  runLog(null, "نوبت بعدی فرا رسیده است.", "success", "watch");
+}
+
+function randomBetween(min, max) {
+  return min + Math.floor(Math.random() * (max - min + 1));
+}
+
+function readJson(file, fallback) {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJson(file, value) {
+  fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+}
+
+function loadStats() {
+  return readJson(STATS_FILE, { version: 1, users: {} });
+}
+
+function updateStats(userName, patch) {
+  const stats = loadStats();
+  const user = stats.users[userName] ||= { runs: 0, wins: 0, losses: 0, stages: 0, bestStage: 0, days: {} };
+  user.runs += patch.runDelta || 0;
+  user.wins += patch.winDelta || 0;
+  user.losses += patch.lossDelta || 0;
+  user.stages += patch.stageDelta || 0;
+  user.bestStage = Math.max(user.bestStage || 0, patch.bestStage || 0);
+  const day = user.days[timestamp()] ||= { runs: 0, wins: 0, losses: 0, stages: 0 };
+  day.runs += patch.runDelta || 0;
+  day.wins += patch.winDelta || 0;
+  day.losses += patch.lossDelta || 0;
+  day.stages += patch.stageDelta || 0;
+  writeJson(STATS_FILE, stats);
+}
+
+function maskCookieHeader(header) {
+  return String(header || "").replace(/(jwt_token=)[^;\s]+/gi, "$1***");
+}
+
+async function apiPost(user, endpoint, body = null, verbose = false) {
+  const url = `${API_BASE}/${endpoint}`;
+  const init = {
+    method: "POST",
+    headers: {
+      "Accept": "application/json, text/javascript, */*; q=0.01",
+      "Accept-Language": "fa-IR,fa;q=0.9,en-US;q=0.8",
+      "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+      "X-Requested-With": "XMLHttpRequest",
+      "Origin": "https://millicampaign.com",
+      "Referer": CONFIG.GAME_URL,
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+    },
+  };
+  const token = String(user.token ?? "")
+    .trim()
+    .replace(/^Bearer\s+/i, "");
+  if (token) {
+    if (/\s/.test(token)) {
+      throw new Error(`Invalid token for user "${user.name}"; token must not contain whitespace`);
+    }
+    init.headers.Authorization = `Bearer ${token}`;
+  } else if (user.cookie) {
+    init.headers.Cookie = user.cookie;
+  } else {
+    throw new Error(`Missing token for user "${user.name}"; set token: "<token>" in users.mjs`);
+  }
+  if (body) init.body = new URLSearchParams(body).toString();
+
+  const response = await fetch(url, init);
+  const text = await response.text();
+  if (response.status === 401) {
+    throw new Error(
+      `HTTP 401 from ${endpoint}: the saved token for "${user.name}" was rejected; replace it in users.mjs with a fresh token`
+    );
+  }
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new Error(`Invalid JSON from ${endpoint}: HTTP ${response.status}`);
+  }
+
+  if (verbose) {
+    ensureDir(LOG_DIR);
+    const safeName = String(user.name).replace(/[^a-z0-9_-]/gi, "_");
+    const file = path.join(LOG_DIR, `${logFileTimestamp()}__${safeName}__POST__${endpoint}.log`);
+    fs.writeFileSync(file, JSON.stringify({
+      timestamp: clock(),
+      url,
+      requestHeaders: { Cookie: maskCookieHeader(user.cookie), "X-Requested-With": "XMLHttpRequest" },
+      body,
+      status: response.status,
+      response: json,
+    }, null, 2), "utf8");
+  }
+  if (!response.ok) throw new Error(`HTTP ${response.status} from ${endpoint}`);
+  return json;
+}
+
+async function checkToken(user, verbose) {
+  const json = await apiPost(user, "gypp-check-token", null, verbose);
+  if (!json.success) throw new Error(json.data || "check-token failed");
+  return json.data;
+}
+
+function selectedUsers(args) {
+  if (!args.user) return USERS;
+  const names = args.user.split(",").map((s) => s.trim()).filter(Boolean);
+  if (names.includes("all")) return USERS;
+  const found = USERS.filter((u) => names.includes(u.name));
+  const missing = names.filter((name) => !USERS.some((u) => u.name === name));
+  if (missing.length) throw new Error(`Unknown user(s): ${missing.join(", ")}`);
+  if (!found.length) throw new Error("No users selected");
+  return found;
+}
+
+function printUsers() {
+  runLog(null, "──── users.mjs ────", "info", "system");
+  if (!USERS.length) {
+    runLog(null, "No users configured. Copy users.example.mjs to users.mjs.", "warn", "system");
+    return;
+  }
+  USERS.forEach((user, index) => {
+    runLog(null, `${String(index + 1).padEnd(3)} ${chalk.bold(user.name)} [configured]`, "info", "system");
+  });
+}
+
+function printStats(name, showHeading = true) {
+  const stats = loadStats();
+  if (showHeading) {
+    console.log(chalk.bold.cyan(`──── statistics${name ? `: ${name}` : ""} ────`));
+  }
+  if (name) {
+    console.log(chalk.gray(JSON.stringify(stats.users[name] || null, null, 2)));
+  } else {
+    console.log(chalk.gray(JSON.stringify(stats, null, 2)));
+  }
+}
+
+async function playUser(user, args) {
+  let state = await checkToken(user, args.verbose);
+  runLog(
+    user.name,
+    `${chalk.gray("state:")} ${chalk.gray("remaining_chance=")}${chalk.bold.yellow(state.remaining_chance)} ${chalk.gray("score=")}${chalk.bold.green(state.score)}`
+  );
+
+  const claimKey = `${user.name}:${timestamp()}`;
+  if (args.claimDaily && !args.check && !dailyClaimAttempts.has(claimKey)) {
+    try {
+      const claimed = await apiPost(user, "gypp-get-mission-chance", { mission_type: "daily-chance" }, args.verbose);
+      dailyClaimAttempts.set(claimKey, true);
+      runLog(
+        user.name,
+        claimed.success ? "daily tickets claimed" : `daily ticket unavailable: ${claimed.data}`,
+        claimed.success ? "success" : "warn"
+      );
+    } catch (error) {
+      runLog(user.name, `daily ticket claim failed: ${error.message}`, "error");
+    }
+    state = await checkToken(user, args.verbose);
+  }
+
+  if (args.check) return { stopped: false, remaining: state.remaining_chance };
+
+  let stagesPlayed = 0;
+  let roundsCompleted = 0;
+  let alternate = false;
+  let consecutiveErrors = 0;
+
+  while (true) {
+    if (args.maxStages > 0 && stagesPlayed >= args.maxStages) break;
+    state = await checkToken(user, args.verbose);
+    if (state.remaining_chance <= 0) {
+      runLog(user.name, "no remaining chances", "warn");
+      break;
+    }
+
+    let videoJson;
+    try {
+      videoJson = await apiPost(user, "gypp-get-video", null, args.verbose);
+    } catch (error) {
+      consecutiveErrors++;
+      runLog(user.name, `get-video error ${consecutiveErrors}/${CONFIG.MAX_CONSECUTIVE_ERRORS}: ${error.message}`, "error");
+      if (consecutiveErrors >= CONFIG.MAX_CONSECUTIVE_ERRORS) return { stopped: true, remaining: state.remaining_chance };
+      await sleep(CONFIG.ERROR_COOLDOWN_MS);
+      continue;
+    }
+
+    if (!videoJson.success) {
+      runLog(user.name, `cannot start stage: ${videoJson.data}`, "warn");
+      break;
+    }
+
+    const video = videoJson.data;
+    runLog(
+      user.name,
+      `${chalk.gray("stage=")}${chalk.bold.cyan(video.current_stage)} ${chalk.gray("chance=")}${chalk.bold.yellow(video.remaining_chance)}\n  ${chalk.gray("video=")}${chalk.blue(video.video)}`
+    );
+
+    let fingerprint = null;
+    let videoBytes = null;
+    try {
+      const identity = await hashVideoContent(video.video);
+      fingerprint = identity.fingerprint;
+      videoBytes = identity.bytes;
+      runLog(user.name, `video saved: ${path.relative(__dirname, identity.filePath)}`, "success");
+    } catch (error) {
+      runLog(user.name, `video identity unavailable; stored answers will not be used for this video: ${error.message}`, "warn");
+    }
+
+    if (args.dryRun) {
+      runLog(user.name, "dry run: answer not submitted");
+      break;
+    }
+
+    let answer;
+    if (args.answer === "learn") {
+      answer = fingerprint ? answerMemory.find(fingerprint) : null;
+      if (answer) {
+        runLog(
+          user.name,
+          `${chalk.gray("guess=")}${chalk.bold.cyan(answer.toUpperCase())} ${chalk.gray("source=")}${chalk.green("known video")}`,
+          "success"
+        );
+      } else {
+        answer = Math.random() < 0.5 ? "left" : "right";
+        runLog(
+          user.name,
+          `${chalk.gray("guess=")}${chalk.bold.yellow(answer.toUpperCase())} ${chalk.gray("source=")}${chalk.yellow(fingerprint ? "random (new video)" : "random (video unavailable)")}`,
+          "warn"
+        );
+      }
+    } else if (args.answer === "left" || args.answer === "right") answer = args.answer;
+    else if (args.answer === "alternate") {
+      answer = alternate ? "right" : "left";
+      alternate = !alternate;
+    } else answer = Math.random() < 0.5 ? "left" : "right";
+
+    await sleep(randomBetween(CONFIG.STAGE_DELAY_MIN_MS, CONFIG.STAGE_DELAY_MAX_MS));
+    const answerJson = await apiPost(user, "gypp-check-answer", {
+      play_token: video.play_token,
+      answer,
+    }, args.verbose);
+    consecutiveErrors = 0;
+
+    if (!answerJson.success) {
+      runLog(user.name, `answer rejected: ${answerJson.data}`, "warn");
+      continue;
+    }
+
+    const result = answerJson.data;
+    if ((result.correct === "left" || result.correct === "right") && fingerprint) {
+      const saved = answerMemory.remember(fingerprint, result.correct, {
+        bytes: videoBytes,
+        currentStage: result.current_stage,
+      });
+      if (saved) runLog(user.name, `learned video content=${fingerprint} answer=${result.correct}`, "success");
+    } else if (result.correct === "left" || result.correct === "right") {
+      runLog(user.name, "correct answer was not cached because video content could not be hashed", "warn");
+    }
+    if (result.result === "win") {
+      updateStats(user.name, { runDelta: 1, winDelta: 1, stageDelta: 1, bestStage: Number(result.current_stage) + 1 });
+      runLog(
+        user.name,
+        `${chalk.bgGreen.black.bold(" ✓ CORRECT / WIN ")} ${chalk.gray("guess=")}${chalk.bold.green(answer.toUpperCase())} ${chalk.gray("correct=")}${chalk.bold.green(String(result.correct || "unknown").toUpperCase())} ${chalk.gray("stage=")}${chalk.bold.cyan(result.current_stage)}`,
+        "success"
+      );
+    } else {
+      updateStats(user.name, { runDelta: 1, lossDelta: 1, stageDelta: 1, bestStage: Number(result.current_stage) });
+      runLog(
+        user.name,
+        `${chalk.bgRed.white.bold(" ✗ WRONG / LOSE ")} ${chalk.gray("guess=")}${chalk.bold.red(answer.toUpperCase())} ${chalk.gray("correct=")}${chalk.bold.green(String(result.correct || "unknown").toUpperCase())} ${chalk.gray("stage=")}${chalk.bold.cyan(result.current_stage)}`,
+        "error"
+      );
+    }
+    stagesPlayed++;
+
+    if (result.has_next) {
+      const maxReached = args.maxStages > 0 && stagesPlayed >= args.maxStages;
+      if (!maxReached) {
+        await turnCountdown(user.name, CONFIG.TURN_GAP_SECONDS);
+      }
+    } else {
+      roundsCompleted++;
+      const maxReached = args.maxStages > 0 && stagesPlayed >= args.maxStages;
+      if (maxReached) break;
+
+      state = await checkToken(user, args.verbose);
+      if (state.remaining_chance <= 0) break;
+
+      runLog(user.name, `round ${roundsCompleted} complete; next round in ${args.roundDelay}s`, "warn");
+      await roundCountdown(user.name, args.roundDelay);
+    }
+  }
+
+  return { stopped: false, remaining: (await checkToken(user, args.verbose)).remaining_chance };
+}
+
+async function main() {
+  printBanner();
+  let args;
+  try {
+    args = parseArgs(process.argv.slice(2));
+  } catch (error) {
+    runLog(null, error.message, "error", "system");
+    process.exitCode = 1;
+    return;
+  }
+  if (args.help) {
+    return;
+  }
+  if (args.version) {
+    return;
+  }
+  if (args.verbose) {
+    ensureDir(LOG_DIR);
+  }
+  if (args.listUsers) {
+    printUsers();
+    return;
+  }
+  if (args.stats) {
+    printStats();
+    return;
+  }
+
+  if (!USERS.length) {
+    runLog(null, "No users configured. Copy users.example.mjs to users.mjs.", "error", "system");
+    process.exitCode = 1;
+    return;
+  }
+
+  let users;
+  try {
+    users = selectedUsers(args);
+  } catch (error) {
+    runLog(null, error.message, "error", "system");
+    process.exitCode = 1;
+    return;
+  }
+
+  if (args.status) {
+    for (const user of users) {
+      try {
+        const state = await checkToken(user, args.verbose);
+        runLog(user.name, `remaining_chance=${state.remaining_chance}, score=${state.score}`);
+      } catch (error) {
+        runLog(user.name, error.message, "error");
+      }
+    }
+    return;
+  }
+
+  let allUsersExhausted = true;
+  for (let index = 0; index < users.length; index++) {
+    const user = users[index];
+    try {
+      const result = await playUser(user, args);
+      if (result.remaining > 0) allUsersExhausted = false;
+    } catch (error) {
+      runLog(user.name, `fatal error: ${error.message}`, "error");
+      allUsersExhausted = false;
+    }
+    if (index < users.length - 1) {
+      await sleep(randomBetween(CONFIG.USER_SWITCH_DELAY_MIN_MS, CONFIG.USER_SWITCH_DELAY_MAX_MS));
+    }
+  }
+
+  if (args.check) return;
+  if (!args.watch) return;
+
+  while (true) {
+    const target = allUsersExhausted
+      ? nextTehranMidnightMs()
+      : Date.now() + CONFIG.WATCH_FALLBACK_SLEEP_MS;
+    const countdownMessage = allUsersExhausted
+      ? "زمان تا روز بعد و بررسی بلیت روزانه"
+      : "زمان تا بررسی مجدد";
+    await watchCountdown(target, countdownMessage);
+    allUsersExhausted = true;
+    runLog(null, "rechecking users", "info", "watch");
+    for (const user of users) {
+      try {
+        const result = await playUser(user, { ...args, maxStages: 0 });
+        if (result.remaining > 0) allUsersExhausted = false;
+      } catch (error) {
+        runLog(user.name, `watch error: ${error.message}`, "warn");
+        allUsersExhausted = false;
+      }
+    }
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  await main();
+}
