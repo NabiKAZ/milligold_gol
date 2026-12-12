@@ -534,6 +534,14 @@ async function checkToken(user, verbose) {
   return json.data;
 }
 
+async function getLeaderboardRank(user, verbose) {
+  const json = await apiPost(user, "gypp-get-leaderboard", null, verbose);
+  if (!json.success) throw new Error(json.data || "leaderboard request failed");
+  const rank = json.data?.user_rank;
+  if (!Number.isFinite(rank)) throw new Error("leaderboard response has no valid user_rank");
+  return rank;
+}
+
 function selectedUsers(args) {
   if (!args.user) return USERS;
   const names = args.user.split(",").map((s) => s.trim()).filter(Boolean);
@@ -772,11 +780,27 @@ async function main() {
 
   if (args.status) {
     for (const user of users) {
+      let state;
       try {
-        const state = await checkToken(user, args.verbose);
-        runLog(user.name, `remaining_chance=${state.remaining_chance}, score=${state.score}`);
+        state = await checkToken(user, args.verbose);
       } catch (error) {
         runLog(user.name, error.message, "error");
+        continue;
+      }
+
+      const stateText =
+        `${chalk.gray("شانس")} ${chalk.bold.yellow(state.remaining_chance)}  ` +
+        `${chalk.gray("امتیاز")} ${chalk.bold.green(state.score)}`;
+      try {
+        const rank = await getLeaderboardRank(user, args.verbose);
+        runLog(
+          user.name,
+          `${stateText}  ${chalk.gray("رتبه")} ${rank > 0 ? chalk.bold.bgHex("#F6C453").black(` #${rank} `) : chalk.bold.gray("بدون رتبه")}`,
+          "success"
+        );
+      } catch (error) {
+        runLog(user.name, `${stateText}  ${chalk.gray("رتبه")} ${chalk.bold.red("نامشخص")}`, "info");
+        runLog(user.name, `leaderboard unavailable: ${error.message}`, "warn");
       }
     }
     return;
