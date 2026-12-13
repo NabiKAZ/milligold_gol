@@ -7,6 +7,9 @@ stats.mock.json
 logs/
 logs-run/
 videos/
+ml/__pycache__/
+ml/models/__pycache__/
+.venv-vision/
 *.log
 *.har
 .history/

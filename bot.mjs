@@ -8,6 +8,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { clearLine, cursorTo } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
@@ -24,6 +25,7 @@ const LOG_DIR = path.join(__dirname, CONFIG.LOG_DIR || "logs");
 const RUN_LOG_DIR = path.join(__dirname, CONFIG.RUN_LOG_DIR || "logs-run");
 const ANSWERS_FILE = path.join(__dirname, CONFIG.ANSWERS_FILE || "known-answers.json");
 const VIDEO_DIR = path.join(__dirname, CONFIG.VIDEO_DIR || "videos");
+const VISION_MODEL = path.join(__dirname, "ml", "models", "hand-side.pt");
 const dailyClaimAttempts = new Map();
 const LEVEL_STYLE = {
   info: chalk.bold.cyan("[INFO] "),
@@ -179,6 +181,59 @@ export async function hashVideoContent(videoUrl, outputDir = VIDEO_DIR) {
       }
     }
   }
+}
+
+function predictPlayerHand(videoPath) {
+  if (!fs.existsSync(VISION_MODEL)) return null;
+
+  const localPython = path.join(__dirname, ".venv-vision", "Scripts", "python.exe");
+  let python = process.env.MILLIGOLD_PYTHON;
+  if (!python && process.platform === "win32") {
+    python = fs.existsSync(localPython) ? localPython : "py";
+  } else if (!python) {
+    python = "python3";
+  }
+  const isWindowsLauncher = process.platform === "win32" && python === "py";
+  const args = isWindowsLauncher
+    ? ["-3.12", path.join(__dirname, "ml", "predict.py"), videoPath]
+    : [path.join(__dirname, "ml", "predict.py"), videoPath];
+  try {
+    const output = execFileSync(python, args, {
+      cwd: __dirname,
+      encoding: "utf8",
+      timeout: CONFIG.VIDEO_HASH_TIMEOUT_MS,
+      windowsHide: true,
+    });
+    const prediction = JSON.parse(output);
+    if (
+      !["left", "right"].includes(prediction.answer) ||
+      !Number.isFinite(prediction.confidence)
+    ) {
+      throw new Error("vision model returned an invalid prediction");
+    }
+    return prediction;
+  } catch (error) {
+    const detail = String(error.stderr || error.message || error).trim().split(/\r?\n/).slice(-1)[0];
+    throw new Error(`vision inference failed: ${detail}`);
+  }
+}
+
+export function resolveLearnAnswer(memoryAnswer, visionPrediction, random = Math.random) {
+  if (memoryAnswer === "left" || memoryAnswer === "right") {
+    return { answer: memoryAnswer, source: "memory" };
+  }
+  if (
+    visionPrediction &&
+    ["left", "right"].includes(visionPrediction.answer) &&
+    Number.isFinite(visionPrediction.confidence)
+  ) {
+    return {
+      answer: visionPrediction.answer,
+      confidence: visionPrediction.confidence,
+      source: "vision",
+    };
+  }
+  return { answer: random() < 0.5 ? "left" : "right", source: "random" };
 }
 
 export class AnswerMemory {
@@ -638,10 +693,12 @@ async function playUser(user, args) {
 
     let fingerprint = null;
     let videoBytes = null;
+    let videoFilePath = null;
     try {
       const identity = await hashVideoContent(video.video);
       fingerprint = identity.fingerprint;
       videoBytes = identity.bytes;
+      videoFilePath = identity.filePath;
       runLog(user.name, `video saved: ${path.relative(__dirname, identity.filePath)}`, "success");
     } catch (error) {
       runLog(user.name, `video identity unavailable; stored answers will not be used for this video: ${error.message}`, "warn");
@@ -654,20 +711,43 @@ async function playUser(user, args) {
 
     let answer;
     if (args.answer === "learn") {
-      answer = fingerprint ? answerMemory.find(fingerprint) : null;
-      if (answer) {
+      const memoryAnswer = fingerprint ? answerMemory.find(fingerprint) : null;
+      if (memoryAnswer) {
+        answer = resolveLearnAnswer(memoryAnswer, null).answer;
         runLog(
           user.name,
           `${chalk.gray("guess=")}${chalk.bold.cyan(answer.toUpperCase())} ${chalk.gray("source=")}${chalk.green("known video")}`,
           "success"
         );
       } else {
-        answer = Math.random() < 0.5 ? "left" : "right";
-        runLog(
-          user.name,
-          `${chalk.gray("guess=")}${chalk.bold.yellow(answer.toUpperCase())} ${chalk.gray("source=")}${chalk.yellow(fingerprint ? "random (new video)" : "random (video unavailable)")}`,
-          "warn"
-        );
+        let visionPrediction = null;
+        if (videoFilePath && fs.existsSync(VISION_MODEL)) {
+          try {
+            visionPrediction = predictPlayerHand(videoFilePath);
+          } catch (error) {
+            runLog(user.name, error.message, "warn");
+          }
+        }
+
+        const decision = resolveLearnAnswer(null, visionPrediction);
+        answer = decision.answer;
+        if (decision.source === "vision") {
+          runLog(
+            user.name,
+            `${chalk.gray("guess=")}${chalk.bold.magenta(answer.toUpperCase())} ${chalk.gray("source=")}${chalk.magenta(`computer vision (${(decision.confidence * 100).toFixed(1)}%)`)}`,
+            "success"
+          );
+        } else {
+          answer = Math.random() < 0.5 ? "left" : "right";
+          const source = fingerprint
+            ? fs.existsSync(VISION_MODEL) ? "vision unavailable" : "random (new video; no vision model)"
+            : "random (video unavailable)";
+          runLog(
+            user.name,
+            `${chalk.gray("guess=")}${chalk.bold.yellow(answer.toUpperCase())} ${chalk.gray("source=")}${chalk.yellow(source)}`,
+            "warn"
+          );
+        }
       }
     } else if (args.answer === "left" || args.answer === "right") answer = args.answer;
     else if (args.answer === "alternate") {
