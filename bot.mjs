@@ -301,7 +301,7 @@ function parseArgs(argv) {
     .option("list-users", { alias: "lu", type: "boolean", default: false, describe: "List configured users" })
     .option("check", { alias: "ck", type: "boolean", default: false, describe: "Check account state only" })
     .option("stats", { alias: "st", type: "boolean", default: false, describe: "Print saved statistics" })
-    .option("status", { type: "boolean", default: false, describe: "Print account state and local statistics" })
+    .option("status", { alias: "s", type: "boolean", default: false, describe: "Print account state and local statistics" })
     .option("claim-daily", { type: "boolean", default: true, describe: "Automatically claim daily tickets (default)" })
     .option("dry-run", { alias: "dr", type: "boolean", default: false, describe: "Get a video but do not submit an answer" })
     .option("answer", {
