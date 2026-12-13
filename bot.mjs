@@ -808,8 +808,8 @@ async function playUser(user, args) {
       state = await checkToken(user, args.verbose);
       if (state.remaining_chance <= 0) break;
 
-      runLog(user.name, `round ${roundsCompleted} complete; next round in ${args.roundDelay}s`, "warn");
-      await roundCountdown(user.name, args.roundDelay);
+      runLog(user.name, `round ${roundsCompleted} complete; next round in ${CONFIG.ROUND_GAP_SECONDS}s`, "warn");
+      await roundCountdown(user.name, CONFIG.ROUND_GAP_SECONDS);
     }
   }
 
