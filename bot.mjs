@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { createHash, randomUUID } from "node:crypto";
 import chalk from "chalk";
 import yargs from "yargs";
+import Table from "cli-table3";
 import { USERS } from "./users.mjs";
 import { CONFIG } from "./config.mjs";
 
@@ -859,6 +860,7 @@ async function main() {
   }
 
   if (args.status) {
+    const rows = [];
     for (const user of users) {
       let state;
       try {
@@ -868,21 +870,60 @@ async function main() {
         continue;
       }
 
-      const stateText =
-        `${chalk.gray("شانس")} ${chalk.bold.yellow(state.remaining_chance)}  ` +
-        `${chalk.gray("امتیاز")} ${chalk.bold.green(state.score)}`;
+      let rank = null;
+      let rankError = null;
       try {
-        const rank = await getLeaderboardRank(user, args.verbose);
-        runLog(
-          user.name,
-          `${stateText}  ${chalk.gray("رتبه")} ${rank > 0 ? chalk.bold.bgHex("#F6C453").black(` #${rank} `) : chalk.bold.gray("بدون رتبه")}`,
-          "success"
-        );
+        rank = await getLeaderboardRank(user, args.verbose);
       } catch (error) {
-        runLog(user.name, `${stateText}  ${chalk.gray("رتبه")} ${chalk.bold.red("نامشخص")}`, "info");
-        runLog(user.name, `leaderboard unavailable: ${error.message}`, "warn");
+        rankError = error.message;
       }
+
+      rows.push({
+        name: user.name,
+        chance: state.remaining_chance,
+        score: state.score,
+        rank: rank,
+        rankError: rankError,
+      });
     }
+
+    if (rows.length === 0) {
+      runLog(null, "No users available", "warn", "system");
+      return;
+    }
+
+    rows.sort((a, b) => {
+      if (a.rank === null && b.rank === null) return 0;
+      if (a.rank === null) return 1;
+      if (b.rank === null) return -1;
+      return a.rank - b.rank;
+    });
+
+    const table = new Table({
+      head: [
+        chalk.bold.cyan("حساب"),
+        chalk.bold.cyan("شانس"),
+        chalk.bold.cyan("امتیاز"),
+        chalk.bold.cyan("رتبه"),
+      ],
+      colWidths: [20, 8, 10, 12],
+      style: { head: ["cyan"], border: ["gray"] },
+    });
+
+    for (const row of rows) {
+      const rankDisplay =
+        row.rank !== null
+          ? chalk.bold.bgHex("#F6C453").black(` #${row.rank} `)
+          : chalk.bold.gray(row.rankError ? "خطا" : "بدون رتبه");
+      table.push([
+        chalk.bold(row.name),
+        chalk.bold.yellow(String(row.chance)),
+        chalk.bold.green(String(row.score)),
+        rankDisplay,
+      ]);
+    }
+
+    console.log(table.toString());
     return;
   }
 
