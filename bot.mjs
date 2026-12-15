@@ -7,6 +7,7 @@
 // Channel: t.me/BotSorati
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { clearLine, cursorTo } from "node:readline";
@@ -116,7 +117,8 @@ function createDownloadProgress(totalBytes) {
   };
 }
 
-export async function hashVideoContent(videoUrl, outputDir = VIDEO_DIR) {
+export async function hashVideoContent(videoUrl, outputDir = VIDEO_DIR, options = {}) {
+  const saveToDisk = options.saveToDisk !== false;
   const url = new URL(videoUrl);
   if (
     url.protocol !== "https:" ||
@@ -148,10 +150,14 @@ export async function hashVideoContent(videoUrl, outputDir = VIDEO_DIR) {
   const hash = createHash("sha256");
   let bytes = 0;
   const progress = createDownloadProgress(contentLength);
-  await fs.promises.mkdir(outputDir, { recursive: true });
-  const tempPath = path.join(outputDir, `.${randomUUID()}.part`);
+  const workingDir = saveToDisk
+    ? outputDir
+    : await fs.promises.mkdtemp(path.join(os.tmpdir(), "milligold-video-"));
+  await fs.promises.mkdir(workingDir, { recursive: true });
+  const tempPath = path.join(workingDir, `.${randomUUID()}.part`);
   let fileHandle;
   let tempExists = false;
+  let keepTemporaryDirectory = false;
   try {
     fileHandle = await fs.promises.open(tempPath, "wx");
     tempExists = true;
@@ -169,19 +175,30 @@ export async function hashVideoContent(videoUrl, outputDir = VIDEO_DIR) {
 
     const digest = hash.digest("hex");
     const fingerprint = `sha256:${digest}`;
-    const filePath = path.join(outputDir, `${digest}.mp4`);
+    const filePath = path.join(workingDir, `${digest}.mp4`);
     await fileHandle.sync();
     await fileHandle.close();
     fileHandle = null;
 
-    try {
-      await fs.promises.link(tempPath, filePath);
-    } catch (error) {
-      if (error.code !== "EEXIST") throw error;
+    if (saveToDisk) {
+      try {
+        await fs.promises.link(tempPath, filePath);
+      } catch (error) {
+        if (error.code !== "EEXIST") throw error;
+      }
+      await fs.promises.unlink(tempPath);
+    } else {
+      await fs.promises.rename(tempPath, filePath);
+      keepTemporaryDirectory = true;
     }
-    await fs.promises.unlink(tempPath);
     tempExists = false;
-    return { fingerprint, bytes, filePath };
+    return {
+      fingerprint,
+      bytes,
+      filePath,
+      saved: saveToDisk,
+      temporaryDirectory: saveToDisk ? null : workingDir,
+    };
   } finally {
     progress.finish(bytes);
     if (fileHandle) await fileHandle.close();
@@ -191,6 +208,9 @@ export async function hashVideoContent(videoUrl, outputDir = VIDEO_DIR) {
       } catch (error) {
         if (error.code !== "ENOENT") throw error;
       }
+    }
+    if (!saveToDisk && !keepTemporaryDirectory) {
+      await fs.promises.rm(workingDir, { recursive: true, force: true });
     }
   }
 }
@@ -387,6 +407,12 @@ function parseArgs(argv) {
     .option("status", { alias: "s", type: "boolean", default: false, describe: "Print account state and local statistics" })
     .option("claim-daily", { type: "boolean", default: true, describe: "Automatically claim daily tickets (default)" })
     .option("dry-run", { alias: "dr", type: "boolean", default: false, describe: "Get a video but do not submit an answer" })
+    .option("no-save-videos", {
+      alias: "nv",
+      type: "boolean",
+      default: false,
+      describe: "Remove downloaded video after analysis instead of keeping it in videos/",
+    })
     .option("answer", {
       choices: ["learn", "left", "right", "random", "alternate"],
       default: "learn",
@@ -538,6 +564,17 @@ function waitForShutdownOrTimeout(milliseconds) {
     timer = setTimeout(() => finish(false), milliseconds);
     shutdownWaiters.add(onShutdown);
   });
+}
+
+async function discardTemporaryVideo(directory, userName) {
+  if (!directory) return;
+  try {
+    await fs.promises.rm(directory, { recursive: true });
+  } catch (error) {
+    if (error.code !== "ENOENT") {
+      runLog(userName, `temporary video cleanup failed: ${error.message}`, "warn");
+    }
+  }
 }
 
 function requestGracefulShutdown() {
@@ -847,17 +884,28 @@ async function playUser(user, args) {
     let fingerprint = null;
     let videoBytes = null;
     let videoFilePath = null;
+    let temporaryVideoDirectory = null;
     try {
-      const identity = await hashVideoContent(video.video);
+      const identity = await hashVideoContent(video.video, VIDEO_DIR, {
+        saveToDisk: !args.noSaveVideos,
+      });
       fingerprint = identity.fingerprint;
       videoBytes = identity.bytes;
       videoFilePath = identity.filePath;
-      runLog(user.name, `video saved: ${path.relative(__dirname, identity.filePath)}`, "success");
+      temporaryVideoDirectory = identity.temporaryDirectory;
+      runLog(
+        user.name,
+        identity.saved
+          ? `video saved: ${path.relative(__dirname, identity.filePath)}`
+          : "video downloaded temporarily; it will be removed after analysis",
+        "success"
+      );
     } catch (error) {
       runLog(user.name, `video identity unavailable; stored answers will not be used for this video: ${error.message}`, "warn");
     }
 
     if (args.dryRun) {
+      await discardTemporaryVideo(temporaryVideoDirectory, user.name);
       activeHand = false;
       runLog(user.name, "dry run: answer not submitted");
       if (shutdownRequested) return { stopped: false, remaining: state.remaining_chance, interrupted: true };
@@ -917,6 +965,7 @@ async function playUser(user, args) {
       alternate = !alternate;
     } else answer = Math.random() < 0.5 ? "left" : "right";
 
+    await discardTemporaryVideo(temporaryVideoDirectory, user.name);
     await sleep(randomBetween(CONFIG.STAGE_DELAY_MIN_MS, CONFIG.STAGE_DELAY_MAX_MS));
     let answerJson;
     try {

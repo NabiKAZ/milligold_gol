@@ -105,6 +105,7 @@ test("gives up on persistent rename errors in under one second", async () => {
 test("hashes downloaded video bytes rather than the temporary URL", async () => {
   const originalFetch = globalThis.fetch;
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "milligold-video-"));
+  let temporaryVideoDirectory;
   globalThis.fetch = async () => {
     const response = new Response(Buffer.from("identical video content"));
     Object.defineProperty(response, "url", {
@@ -130,9 +131,23 @@ test("hashes downloaded video bytes rather than the temporary URL", async () => 
       Buffer.from("identical video content")
     );
     assert.deepEqual(fs.readdirSync(tempDir), [`${first.fingerprint.slice(7)}.mp4`]);
+
+    const transient = await hashVideoContent(
+      "https://millicampaign.arvanvod.ir/third.mp4?signature=third",
+      tempDir,
+      { saveToDisk: false }
+    );
+    temporaryVideoDirectory = transient.temporaryDirectory;
+    assert.equal(transient.saved, false);
+    assert.equal(fs.existsSync(transient.filePath), true);
+    assert.equal(path.dirname(transient.filePath), transient.temporaryDirectory);
+    assert.deepEqual(fs.readdirSync(tempDir), [`${first.fingerprint.slice(7)}.mp4`]);
   } finally {
     globalThis.fetch = originalFetch;
     fs.rmSync(tempDir, { recursive: true, force: true });
+    if (temporaryVideoDirectory) {
+      fs.rmSync(temporaryVideoDirectory, { recursive: true, force: true });
+    }
   }
 });
 
