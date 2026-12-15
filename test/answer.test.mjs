@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { resolveLearnAnswer } from "../bot.mjs";
+import { classifyStageLimit, resolveLearnAnswer, shouldPauseAfterStage } from "../bot.mjs";
 
 test("left and right are the only valid game answers", () => {
   const valid = new Set(["left", "right"]);
@@ -28,4 +28,20 @@ test("random answer remains the fallback when vision is unavailable", () => {
     resolveLearnAnswer(null, null, () => 0.9),
     { answer: "right", source: "random" }
   );
+});
+
+test("stage limit is disabled when omitted and stops after the target stage", () => {
+  assert.equal(classifyStageLimit(40, 0), "disabled");
+  assert.equal(classifyStageLimit(40, 41), "continue");
+  assert.equal(classifyStageLimit(41, 41), "target");
+  assert.equal(classifyStageLimit(42, 41), "passed");
+  assert.equal(classifyStageLimit(undefined, 41), "unknown");
+});
+
+test("stage limit is checked after submitting the fetched video's answer", () => {
+  assert.equal(shouldPauseAfterStage(40, 41, 41), true);
+  assert.equal(shouldPauseAfterStage(41, 41, 41), true);
+  assert.equal(shouldPauseAfterStage(42, 42, 41), true);
+  assert.equal(shouldPauseAfterStage(40, 40, 41), false);
+  assert.equal(shouldPauseAfterStage(42, 42, 0), false);
 });

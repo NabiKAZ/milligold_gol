@@ -245,6 +245,23 @@ export function resolveLearnAnswer(memoryAnswer, visionPrediction, random = Math
   return { answer: random() < 0.5 ? "left" : "right", source: "random" };
 }
 
+export function classifyStageLimit(currentStage, stopAtStage) {
+  if (!Number.isSafeInteger(stopAtStage) || stopAtStage <= 0) return "disabled";
+  const stage = Number(currentStage);
+  if (!Number.isSafeInteger(stage) || stage < 0) return "unknown";
+  if (stage > stopAtStage) return "passed";
+  if (stage === stopAtStage) return "target";
+  return "continue";
+}
+
+export function shouldPauseAfterStage(currentStage, stageAfterAnswer, stopAtStage) {
+  const states = [
+    classifyStageLimit(currentStage, stopAtStage),
+    classifyStageLimit(stageAfterAnswer, stopAtStage),
+  ];
+  return states.includes("target") || states.includes("passed");
+}
+
 async function withFileLock(file, operation) {
   await fs.promises.mkdir(path.dirname(file), { recursive: true });
   const key = path.resolve(file);
@@ -373,6 +390,12 @@ function parseArgs(argv) {
       describe: "Answer strategy",
     })
     .option("max-stages", { type: "number", default: 0, describe: "Maximum stages to play (0 = unlimited)" })
+    .option("stage", {
+      alias: "S",
+      type: "number",
+      default: 0,
+      describe: "Stop each account for today after completing this stage (0 = disabled)",
+    })
     .option("round-delay", {
       type: "number",
       default: CONFIG.ROUND_GAP_SECONDS,
@@ -383,6 +406,9 @@ function parseArgs(argv) {
     .check((args) => {
       if (!Number.isSafeInteger(args.maxStages) || args.maxStages < 0) {
         throw new Error("--max-stages must be a non-negative integer.");
+      }
+      if (!Number.isSafeInteger(args.stage) || args.stage < 0) {
+        throw new Error("--stage must be a non-negative integer.");
       }
       if (!Number.isSafeInteger(args.roundDelay) || args.roundDelay < 0 || args.roundDelay > 3600) {
         throw new Error("--round-delay must be an integer from 0 to 3600.");
@@ -581,6 +607,10 @@ async function updateStats(userName, patch) {
   });
 }
 
+function markDailyStageStop(userName, dailyStageStops) {
+  dailyStageStops.set(userName, timestamp());
+}
+
 function maskCookieHeader(header) {
   return String(header || "").replace(/(jwt_token=)[^;\s]+/gi, "$1***");
 }
@@ -748,10 +778,18 @@ async function playUser(user, args) {
     }
 
     const video = videoJson.data;
+    const stage = Number(video.current_stage);
+    const stageLimitState = classifyStageLimit(video.current_stage, args.stage);
     runLog(
       user.name,
       `${chalk.gray("stage=")}${chalk.bold.cyan(video.current_stage)} ${chalk.gray("chance=")}${chalk.bold.yellow(video.remaining_chance)}\n  ${chalk.gray("video=")}${chalk.blue(video.video)}`
     );
+
+    if (stageLimitState === "passed") {
+      runLog(user.name, `stage ${stage} is beyond --stage ${args.stage}; finishing this video before pausing`, "warn");
+    } else if (stageLimitState === "unknown" && args.stage > 0) {
+      runLog(user.name, "cannot verify stage before playing; will finish this video and check the answer result", "warn");
+    }
 
     let fingerprint = null;
     let videoBytes = null;
@@ -868,6 +906,31 @@ async function playUser(user, args) {
       );
     }
     stagesPlayed++;
+
+    const resultStage = Number(result.current_stage);
+    const resultStageLimitState = classifyStageLimit(result.current_stage, args.stage);
+    const stageLimitReached = shouldPauseAfterStage(video.current_stage, result.current_stage, args.stage);
+    const stageCouldNotBeVerified =
+      args.stage > 0 &&
+      stageLimitState === "unknown" &&
+      resultStageLimitState === "unknown";
+
+    if (stageLimitReached || stageCouldNotBeVerified) {
+      const reachedStage = Number.isSafeInteger(resultStage) ? resultStage : stage;
+      runLog(
+        user.name,
+        stageCouldNotBeVerified
+          ? `stage could not be verified after this answer; pausing to avoid spending another chance`
+          : `completed the current video at stage ${reachedStage}; pausing this account for today`,
+        stageCouldNotBeVerified ? "warn" : "success"
+      );
+      return {
+        stopped: false,
+        remaining: Number(result.remaining_chance ?? video.remaining_chance ?? state.remaining_chance),
+        dailyStageLimitReached: true,
+        stage: Number.isSafeInteger(reachedStage) ? reachedStage : null,
+      };
+    }
 
     if (result.has_next) {
       const maxReached = args.maxStages > 0 && stagesPlayed >= args.maxStages;
@@ -1033,14 +1096,23 @@ async function main() {
     return;
   }
 
+  const dailyStageStops = new Map();
+
   let allUsersExhausted = true;
   const failedUsers = new Set();
   for (let index = 0; index < users.length; index++) {
     const user = users[index];
+    if (dailyStageStops.get(user.name) === timestamp()) {
+      runLog(user.name, `daily stage limit ${args.stage} already reached; resuming tomorrow`, "info");
+      continue;
+    }
     try {
       const result = await playUserResumable(user, args);
+      if (result.dailyStageLimitReached) {
+        markDailyStageStop(user.name, dailyStageStops);
+      }
       if (result.stopped) failedUsers.add(user.name);
-      if (result.remaining > 0) allUsersExhausted = false;
+      if (result.remaining > 0 && !result.dailyStageLimitReached) allUsersExhausted = false;
     } catch (error) {
       runLog(user.name, `fatal error: ${error.message}`, "error");
       failedUsers.add(user.name);
@@ -1056,11 +1128,12 @@ async function main() {
 
   while (true) {
     const recovering = failedUsers.size > 0;
+    const nextReset = nextTehranMidnightMs();
     const target = recovering
       ? Date.now() + 1000
       : allUsersExhausted
-        ? nextTehranMidnightMs()
-        : Date.now() + CONFIG.WATCH_FALLBACK_SLEEP_MS;
+        ? nextReset
+        : Math.min(nextReset, Date.now() + CONFIG.WATCH_FALLBACK_SLEEP_MS);
     const countdownMessage = recovering
       ? "ادامه از مرحله‌ی فعلی پس از خطا"
       : allUsersExhausted
@@ -1069,15 +1142,18 @@ async function main() {
     await watchCountdown(target, countdownMessage);
     const usersToRun = recovering
       ? users.filter((user) => failedUsers.has(user.name))
-      : users;
+      : users.filter((user) => dailyStageStops.get(user.name) !== timestamp());
     failedUsers.clear();
     allUsersExhausted = true;
     runLog(null, recovering ? "resuming interrupted users" : "rechecking users", "info", "watch");
     for (const user of usersToRun) {
       try {
         const result = await playUserResumable(user, { ...args, maxStages: 0 });
+        if (result.dailyStageLimitReached) {
+          markDailyStageStop(user.name, dailyStageStops);
+        }
         if (result.stopped) failedUsers.add(user.name);
-        if (result.remaining > 0) allUsersExhausted = false;
+        if (result.remaining > 0 && !result.dailyStageLimitReached) allUsersExhausted = false;
       } catch (error) {
         runLog(user.name, `watch error: ${error.message}`, "warn");
         failedUsers.add(user.name);
