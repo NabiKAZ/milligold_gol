@@ -15,6 +15,7 @@ import { createHash, randomUUID } from "node:crypto";
 import chalk from "chalk";
 import yargs from "yargs";
 import Table from "cli-table3";
+import lockfile from "proper-lockfile";
 import { USERS } from "./users.mjs";
 import { CONFIG } from "./config.mjs";
 
@@ -28,6 +29,13 @@ const ANSWERS_FILE = path.join(__dirname, CONFIG.ANSWERS_FILE || "known-answers.
 const VIDEO_DIR = path.join(__dirname, CONFIG.VIDEO_DIR || "videos");
 const VISION_MODEL = path.join(__dirname, "ml", "models", "hand-side.pt");
 const dailyClaimAttempts = new Map();
+const FILE_LOCK_OPTIONS = {
+  realpath: false,
+  stale: 30_000,
+  update: 10_000,
+  retries: { retries: 10, minTimeout: 10, maxTimeout: 50, factor: 1.2 },
+};
+const fileLockQueues = new Map();
 const LEVEL_STYLE = {
   info: chalk.bold.cyan("[INFO] "),
   success: chalk.bold.green("[OK]   "),
@@ -237,6 +245,60 @@ export function resolveLearnAnswer(memoryAnswer, visionPrediction, random = Math
   return { answer: random() < 0.5 ? "left" : "right", source: "random" };
 }
 
+async function withFileLock(file, operation) {
+  await fs.promises.mkdir(path.dirname(file), { recursive: true });
+  const key = path.resolve(file);
+  const previous = fileLockQueues.get(key) || Promise.resolve();
+  let releaseQueue;
+  const queued = new Promise((resolve) => {
+    releaseQueue = resolve;
+  });
+  const queueTail = previous.then(() => queued);
+  fileLockQueues.set(key, queueTail);
+  await previous;
+  try {
+    const release = await lockfile.lock(file, FILE_LOCK_OPTIONS);
+    try {
+      return await operation();
+    } finally {
+      await release();
+    }
+  } finally {
+    releaseQueue();
+    if (fileLockQueues.get(key) === queueTail) fileLockQueues.delete(key);
+  }
+}
+
+export async function writeJsonAtomic(file, value, renameFile = fs.promises.rename) {
+  await fs.promises.mkdir(path.dirname(file), { recursive: true });
+  const tempFile = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
+  try {
+    await fs.promises.writeFile(tempFile, `${JSON.stringify(value, null, 2)}\n`, {
+      encoding: "utf8",
+      flag: "wx",
+    });
+    const retryableCodes = new Set(["EACCES", "EBUSY", "EPERM"]);
+    const deadline = Date.now() + 700;
+    let delay = 100;
+    while (true) {
+      try {
+        await renameFile(tempFile, file);
+        break;
+      } catch (error) {
+        if (!retryableCodes.has(error.code) || Date.now() >= deadline) throw error;
+        await sleep(Math.min(delay, deadline - Date.now()));
+        delay = Math.min(delay * 2, 250);
+      }
+    }
+  } finally {
+    try {
+      await fs.promises.unlink(tempFile);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+  }
+}
+
 export class AnswerMemory {
   constructor(file) {
     this.file = file;
@@ -265,28 +327,29 @@ export class AnswerMemory {
     return found && (found.answer === "left" || found.answer === "right") ? found.answer : null;
   }
 
-  remember(fingerprint, answer, metadata = {}) {
+  async remember(fingerprint, answer, metadata = {}) {
     if (!/^sha256:[a-f0-9]{64}$/.test(fingerprint) || !["left", "right"].includes(answer)) {
       return false;
     }
-    const memory = this.load();
-    const previous = memory.answers[fingerprint];
-    const conflicts = previous?.answer && previous.answer !== answer;
-    memory.answers[fingerprint] = {
-      answer,
-      bytes: metadata.bytes ?? null,
-      currentStage: metadata.currentStage ?? null,
-      correctCount: Number(previous?.correctCount || 0) + 1,
-      conflictCount: Number(previous?.conflictCount || 0) + (conflicts ? 1 : 0),
-      firstSeenAt: previous?.firstSeenAt || new Date().toISOString(),
-      lastSeenAt: new Date().toISOString(),
-    };
-    memory.updatedAt = new Date().toISOString();
-    memory.version = 2;
-    delete memory.legacyUrlEntriesIgnored;
-    fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    fs.writeFileSync(this.file, `${JSON.stringify(memory, null, 2)}\n`, "utf8");
-    return true;
+    return withFileLock(this.file, async () => {
+      const memory = this.load();
+      const previous = memory.answers[fingerprint];
+      const conflicts = previous?.answer && previous.answer !== answer;
+      memory.answers[fingerprint] = {
+        answer,
+        bytes: metadata.bytes ?? null,
+        currentStage: metadata.currentStage ?? null,
+        correctCount: Number(previous?.correctCount || 0) + 1,
+        conflictCount: Number(previous?.conflictCount || 0) + (conflicts ? 1 : 0),
+        firstSeenAt: previous?.firstSeenAt || new Date().toISOString(),
+        lastSeenAt: new Date().toISOString(),
+      };
+      memory.updatedAt = new Date().toISOString();
+      memory.version = 2;
+      delete memory.legacyUrlEntriesIgnored;
+      await writeJsonAtomic(this.file, memory);
+      return true;
+    });
   }
 }
 
@@ -496,28 +559,26 @@ function readJson(file, fallback) {
   }
 }
 
-function writeJson(file, value) {
-  fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-}
-
 function loadStats() {
   return readJson(STATS_FILE, { version: 1, users: {} });
 }
 
-function updateStats(userName, patch) {
-  const stats = loadStats();
-  const user = stats.users[userName] ||= { runs: 0, wins: 0, losses: 0, stages: 0, bestStage: 0, days: {} };
-  user.runs += patch.runDelta || 0;
-  user.wins += patch.winDelta || 0;
-  user.losses += patch.lossDelta || 0;
-  user.stages += patch.stageDelta || 0;
-  user.bestStage = Math.max(user.bestStage || 0, patch.bestStage || 0);
-  const day = user.days[timestamp()] ||= { runs: 0, wins: 0, losses: 0, stages: 0 };
-  day.runs += patch.runDelta || 0;
-  day.wins += patch.winDelta || 0;
-  day.losses += patch.lossDelta || 0;
-  day.stages += patch.stageDelta || 0;
-  writeJson(STATS_FILE, stats);
+async function updateStats(userName, patch) {
+  await withFileLock(STATS_FILE, async () => {
+    const stats = loadStats();
+    const user = stats.users[userName] ||= { runs: 0, wins: 0, losses: 0, stages: 0, bestStage: 0, days: {} };
+    user.runs += patch.runDelta || 0;
+    user.wins += patch.winDelta || 0;
+    user.losses += patch.lossDelta || 0;
+    user.stages += patch.stageDelta || 0;
+    user.bestStage = Math.max(user.bestStage || 0, patch.bestStage || 0);
+    const day = user.days[timestamp()] ||= { runs: 0, wins: 0, losses: 0, stages: 0 };
+    day.runs += patch.runDelta || 0;
+    day.wins += patch.winDelta || 0;
+    day.losses += patch.lossDelta || 0;
+    day.stages += patch.stageDelta || 0;
+    await writeJsonAtomic(STATS_FILE, stats);
+  });
 }
 
 function maskCookieHeader(header) {
@@ -770,23 +831,36 @@ async function playUser(user, args) {
 
     const result = answerJson.data;
     if ((result.correct === "left" || result.correct === "right") && fingerprint) {
-      const saved = answerMemory.remember(fingerprint, result.correct, {
-        bytes: videoBytes,
-        currentStage: result.current_stage,
-      });
+      let saved = false;
+      try {
+        saved = await answerMemory.remember(fingerprint, result.correct, {
+          bytes: videoBytes,
+          currentStage: result.current_stage,
+        });
+      } catch (error) {
+        runLog(user.name, `answer memory save failed; continuing: ${error.message}`, "warn");
+      }
       if (saved) runLog(user.name, `learned video content=${fingerprint} answer=${result.correct}`, "success");
     } else if (result.correct === "left" || result.correct === "right") {
       runLog(user.name, "correct answer was not cached because video content could not be hashed", "warn");
     }
     if (result.result === "win") {
-      updateStats(user.name, { runDelta: 1, winDelta: 1, stageDelta: 1, bestStage: Number(result.current_stage) + 1 });
+      try {
+        await updateStats(user.name, { runDelta: 1, winDelta: 1, stageDelta: 1, bestStage: Number(result.current_stage) + 1 });
+      } catch (error) {
+        runLog(user.name, `statistics update failed; continuing: ${error.message}`, "warn");
+      }
       runLog(
         user.name,
         `${chalk.bgGreen.black.bold(" ✓ CORRECT / WIN ")} ${chalk.gray("guess=")}${chalk.bold.green(answer.toUpperCase())} ${chalk.gray("correct=")}${chalk.bold.green(String(result.correct || "unknown").toUpperCase())} ${chalk.gray("stage=")}${chalk.bold.cyan(result.current_stage)}`,
         "success"
       );
     } else {
-      updateStats(user.name, { runDelta: 1, lossDelta: 1, stageDelta: 1, bestStage: Number(result.current_stage) });
+      try {
+        await updateStats(user.name, { runDelta: 1, lossDelta: 1, stageDelta: 1, bestStage: Number(result.current_stage) });
+      } catch (error) {
+        runLog(user.name, `statistics update failed; continuing: ${error.message}`, "warn");
+      }
       runLog(
         user.name,
         `${chalk.bgRed.white.bold(" ✗ WRONG / LOSE ")} ${chalk.gray("guess=")}${chalk.bold.red(answer.toUpperCase())} ${chalk.gray("correct=")}${chalk.bold.green(String(result.correct || "unknown").toUpperCase())} ${chalk.gray("stage=")}${chalk.bold.cyan(result.current_stage)}`,
@@ -814,6 +888,38 @@ async function playUser(user, args) {
   }
 
   return { stopped: false, remaining: (await checkToken(user, args.verbose)).remaining_chance };
+}
+
+async function playUserResumable(user, args) {
+  let consecutiveErrors = 0;
+  let remaining = 0;
+
+  while (consecutiveErrors < CONFIG.MAX_CONSECUTIVE_ERRORS) {
+    try {
+      const result = await playUser(user, args);
+      remaining = result.remaining;
+      if (!result.stopped) return result;
+      consecutiveErrors++;
+      runLog(
+        user.name,
+        `run interrupted; resuming from current server state (${consecutiveErrors}/${CONFIG.MAX_CONSECUTIVE_ERRORS})`,
+        "warn"
+      );
+    } catch (error) {
+      consecutiveErrors++;
+      runLog(
+        user.name,
+        `run error; resuming from current server state (${consecutiveErrors}/${CONFIG.MAX_CONSECUTIVE_ERRORS}): ${error.message}`,
+        "warn"
+      );
+    }
+
+    if (consecutiveErrors < CONFIG.MAX_CONSECUTIVE_ERRORS) {
+      await sleep(Math.min(CONFIG.ERROR_COOLDOWN_MS, 1000));
+    }
+  }
+
+  return { stopped: true, remaining };
 }
 
 async function main() {
@@ -928,13 +1034,16 @@ async function main() {
   }
 
   let allUsersExhausted = true;
+  const failedUsers = new Set();
   for (let index = 0; index < users.length; index++) {
     const user = users[index];
     try {
-      const result = await playUser(user, args);
+      const result = await playUserResumable(user, args);
+      if (result.stopped) failedUsers.add(user.name);
       if (result.remaining > 0) allUsersExhausted = false;
     } catch (error) {
       runLog(user.name, `fatal error: ${error.message}`, "error");
+      failedUsers.add(user.name);
       allUsersExhausted = false;
     }
     if (index < users.length - 1) {
@@ -946,21 +1055,32 @@ async function main() {
   if (!args.watch) return;
 
   while (true) {
-    const target = allUsersExhausted
-      ? nextTehranMidnightMs()
-      : Date.now() + CONFIG.WATCH_FALLBACK_SLEEP_MS;
-    const countdownMessage = allUsersExhausted
-      ? "زمان تا روز بعد و بررسی بلیت روزانه"
-      : "زمان تا بررسی مجدد";
+    const recovering = failedUsers.size > 0;
+    const target = recovering
+      ? Date.now() + 1000
+      : allUsersExhausted
+        ? nextTehranMidnightMs()
+        : Date.now() + CONFIG.WATCH_FALLBACK_SLEEP_MS;
+    const countdownMessage = recovering
+      ? "ادامه از مرحله‌ی فعلی پس از خطا"
+      : allUsersExhausted
+        ? "زمان تا روز بعد و بررسی بلیت روزانه"
+        : "زمان تا بررسی مجدد";
     await watchCountdown(target, countdownMessage);
+    const usersToRun = recovering
+      ? users.filter((user) => failedUsers.has(user.name))
+      : users;
+    failedUsers.clear();
     allUsersExhausted = true;
-    runLog(null, "rechecking users", "info", "watch");
-    for (const user of users) {
+    runLog(null, recovering ? "resuming interrupted users" : "rechecking users", "info", "watch");
+    for (const user of usersToRun) {
       try {
-        const result = await playUser(user, { ...args, maxStages: 0 });
+        const result = await playUserResumable(user, { ...args, maxStages: 0 });
+        if (result.stopped) failedUsers.add(user.name);
         if (result.remaining > 0) allUsersExhausted = false;
       } catch (error) {
         runLog(user.name, `watch error: ${error.message}`, "warn");
+        failedUsers.add(user.name);
         allUsersExhausted = false;
       }
     }
