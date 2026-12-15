@@ -36,6 +36,9 @@ const FILE_LOCK_OPTIONS = {
   retries: { retries: 10, minTimeout: 10, maxTimeout: 50, factor: 1.2 },
 };
 const fileLockQueues = new Map();
+let shutdownRequested = false;
+let activeHand = false;
+const shutdownWaiters = new Set();
 const LEVEL_STYLE = {
   info: chalk.bold.cyan("[INFO] "),
   success: chalk.bold.green("[OK]   "),
@@ -522,9 +525,44 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function waitForShutdownOrTimeout(milliseconds) {
+  if (shutdownRequested) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let timer;
+    const finish = (interrupted) => {
+      clearTimeout(timer);
+      shutdownWaiters.delete(onShutdown);
+      resolve(interrupted);
+    };
+    const onShutdown = () => finish(true);
+    timer = setTimeout(() => finish(false), milliseconds);
+    shutdownWaiters.add(onShutdown);
+  });
+}
+
+function requestGracefulShutdown() {
+  if (shutdownRequested) return;
+  shutdownRequested = true;
+  process.exitCode = 130;
+  for (const wake of [...shutdownWaiters]) wake();
+  try {
+    runLog(
+      null,
+      activeHand
+        ? "Ctrl+C received after the game-start request; finishing this hand before exit."
+        : "Ctrl+C received before starting a hand; exiting safely.",
+      "warn",
+      "system"
+    );
+  } catch (error) {
+    console.error(`Could not write shutdown log: ${error.message}`);
+  }
+}
+
 async function countdown(userName, seconds, message) {
   const header = `${chalk.gray(formatLogTimestamp())} ${LEVEL_STYLE.info} ${chalk.cyan(`[${userName}]`)} `;
   for (let remaining = seconds; remaining > 0; remaining--) {
+    if (shutdownRequested) break;
     const line = `${header}${chalk.yellow(`⏳ ${message}: ${remaining} ثانیه`)}`;
     if (process.stdout.isTTY) {
       cursorTo(process.stdout, 0);
@@ -533,13 +571,13 @@ async function countdown(userName, seconds, message) {
     } else {
       console.log(line);
     }
-    await sleep(1000);
+    if (await waitForShutdownOrTimeout(1000)) break;
   }
   if (process.stdout.isTTY) {
     cursorTo(process.stdout, 0);
     clearLine(process.stdout, 0);
   }
-  runLog(userName, `${message}؛ مکث تمام شد.`, "success");
+  if (!shutdownRequested) runLog(userName, `${message}؛ مکث تمام شد.`, "success");
 }
 
 async function turnCountdown(userName, seconds) {
@@ -553,6 +591,7 @@ async function roundCountdown(userName, seconds) {
 async function watchCountdown(targetMs, message, nonTtyIntervalMs = 60_000) {
   const header = `${chalk.gray(formatLogTimestamp())} ${LEVEL_STYLE.info} ${chalk.magenta("[WATCH]")} `;
   while (true) {
+    if (shutdownRequested) break;
     const remaining = targetMs - Date.now();
     if (remaining <= 0) break;
     const line = `${header}${chalk.yellow(`⏳ ${message}: ${formatCountdown(remaining)}`)}`;
@@ -560,17 +599,17 @@ async function watchCountdown(targetMs, message, nonTtyIntervalMs = 60_000) {
       cursorTo(process.stdout, 0);
       clearLine(process.stdout, 0);
       process.stdout.write(line);
-      await sleep(Math.min(remaining, 1000));
+      if (await waitForShutdownOrTimeout(Math.min(remaining, 1000))) break;
     } else {
       runLog(null, `⏳ ${message}: ${formatCountdown(remaining)}`, "info", "watch");
-      await sleep(Math.min(remaining, nonTtyIntervalMs));
+      if (await waitForShutdownOrTimeout(Math.min(remaining, nonTtyIntervalMs))) break;
     }
   }
   if (process.stdout.isTTY) {
     cursorTo(process.stdout, 0);
     clearLine(process.stdout, 0);
   }
-  runLog(null, "نوبت بعدی فرا رسیده است.", "success", "watch");
+  if (!shutdownRequested) runLog(null, "نوبت بعدی فرا رسیده است.", "success", "watch");
 }
 
 function randomBetween(min, max) {
@@ -725,6 +764,7 @@ function printStats(name, showHeading = true) {
 
 async function playUser(user, args) {
   let state = await checkToken(user, args.verbose);
+  if (shutdownRequested) return { stopped: false, remaining: state.remaining_chance, interrupted: true };
   runLog(
     user.name,
     `${chalk.gray("state:")} ${chalk.gray("remaining_chance=")}${chalk.bold.yellow(state.remaining_chance)} ${chalk.gray("score=")}${chalk.bold.green(state.score)}`
@@ -743,6 +783,7 @@ async function playUser(user, args) {
     } catch (error) {
       runLog(user.name, `daily ticket claim failed: ${error.message}`, "error");
     }
+    if (shutdownRequested) return { stopped: false, remaining: state.remaining_chance, interrupted: true };
     state = await checkToken(user, args.verbose);
   }
 
@@ -754,26 +795,38 @@ async function playUser(user, args) {
   let consecutiveErrors = 0;
 
   while (true) {
+    if (shutdownRequested) return { stopped: false, remaining: state.remaining_chance, interrupted: true };
     if (args.maxStages > 0 && stagesPlayed >= args.maxStages) break;
     state = await checkToken(user, args.verbose);
+    if (shutdownRequested) return { stopped: false, remaining: state.remaining_chance, interrupted: true };
     if (state.remaining_chance <= 0) {
       runLog(user.name, "no remaining chances", "warn");
       break;
     }
 
     let videoJson;
+    activeHand = true;
     try {
       videoJson = await apiPost(user, "gypp-get-video", null, args.verbose);
     } catch (error) {
+      activeHand = false;
+      if (shutdownRequested) {
+        runLog(user.name, `could not receive the current hand before exit: ${error.message}`, "warn");
+        return { stopped: false, remaining: state.remaining_chance, interrupted: true };
+      }
       consecutiveErrors++;
       runLog(user.name, `get-video error ${consecutiveErrors}/${CONFIG.MAX_CONSECUTIVE_ERRORS}: ${error.message}`, "error");
       if (consecutiveErrors >= CONFIG.MAX_CONSECUTIVE_ERRORS) return { stopped: true, remaining: state.remaining_chance };
-      await sleep(CONFIG.ERROR_COOLDOWN_MS);
+      if (await waitForShutdownOrTimeout(CONFIG.ERROR_COOLDOWN_MS)) {
+        return { stopped: false, remaining: state.remaining_chance, interrupted: true };
+      }
       continue;
     }
 
     if (!videoJson.success) {
+      activeHand = false;
       runLog(user.name, `cannot start stage: ${videoJson.data}`, "warn");
+      if (shutdownRequested) return { stopped: false, remaining: state.remaining_chance, interrupted: true };
       break;
     }
 
@@ -805,13 +858,22 @@ async function playUser(user, args) {
     }
 
     if (args.dryRun) {
+      activeHand = false;
       runLog(user.name, "dry run: answer not submitted");
+      if (shutdownRequested) return { stopped: false, remaining: state.remaining_chance, interrupted: true };
       break;
     }
 
     let answer;
     if (args.answer === "learn") {
-      const memoryAnswer = fingerprint ? answerMemory.find(fingerprint) : null;
+      let memoryAnswer = null;
+      if (fingerprint) {
+        try {
+          memoryAnswer = answerMemory.find(fingerprint);
+        } catch (error) {
+          runLog(user.name, `answer memory lookup failed; continuing: ${error.message}`, "warn");
+        }
+      }
       if (memoryAnswer) {
         answer = resolveLearnAnswer(memoryAnswer, null).answer;
         runLog(
@@ -856,14 +918,25 @@ async function playUser(user, args) {
     } else answer = Math.random() < 0.5 ? "left" : "right";
 
     await sleep(randomBetween(CONFIG.STAGE_DELAY_MIN_MS, CONFIG.STAGE_DELAY_MAX_MS));
-    const answerJson = await apiPost(user, "gypp-check-answer", {
-      play_token: video.play_token,
-      answer,
-    }, args.verbose);
+    let answerJson;
+    try {
+      answerJson = await apiPost(user, "gypp-check-answer", {
+        play_token: video.play_token,
+        answer,
+      }, args.verbose);
+    } catch (error) {
+      activeHand = false;
+      if (shutdownRequested) {
+        runLog(user.name, `answer result was not confirmed; exiting without starting another hand: ${error.message}`, "warn");
+      }
+      throw error;
+    }
     consecutiveErrors = 0;
 
     if (!answerJson.success) {
+      activeHand = false;
       runLog(user.name, `answer rejected: ${answerJson.data}`, "warn");
+      if (shutdownRequested) return { stopped: false, remaining: state.remaining_chance, interrupted: true };
       continue;
     }
 
@@ -906,6 +979,15 @@ async function playUser(user, args) {
       );
     }
     stagesPlayed++;
+    activeHand = false;
+
+    if (shutdownRequested) {
+      return {
+        stopped: false,
+        remaining: Number(result.remaining_chance ?? video.remaining_chance ?? state.remaining_chance),
+        interrupted: true,
+      };
+    }
 
     const resultStage = Number(result.current_stage);
     const resultStageLimitState = classifyStageLimit(result.current_stage, args.stage);
@@ -950,7 +1032,12 @@ async function playUser(user, args) {
     }
   }
 
-  return { stopped: false, remaining: (await checkToken(user, args.verbose)).remaining_chance };
+  const finalState = await checkToken(user, args.verbose);
+  return {
+    stopped: false,
+    remaining: finalState.remaining_chance,
+    interrupted: shutdownRequested,
+  };
 }
 
 async function playUserResumable(user, args) {
@@ -958,9 +1045,11 @@ async function playUserResumable(user, args) {
   let remaining = 0;
 
   while (consecutiveErrors < CONFIG.MAX_CONSECUTIVE_ERRORS) {
+    if (shutdownRequested) return { stopped: false, remaining, interrupted: true };
     try {
       const result = await playUser(user, args);
       remaining = result.remaining;
+      if (result.interrupted || shutdownRequested) return { ...result, interrupted: true };
       if (!result.stopped) return result;
       consecutiveErrors++;
       runLog(
@@ -969,6 +1058,10 @@ async function playUserResumable(user, args) {
         "warn"
       );
     } catch (error) {
+      if (shutdownRequested) {
+        runLog(user.name, `exiting after interrupted request: ${error.message}`, "warn");
+        return { stopped: false, remaining, interrupted: true };
+      }
       consecutiveErrors++;
       runLog(
         user.name,
@@ -978,7 +1071,9 @@ async function playUserResumable(user, args) {
     }
 
     if (consecutiveErrors < CONFIG.MAX_CONSECUTIVE_ERRORS) {
-      await sleep(Math.min(CONFIG.ERROR_COOLDOWN_MS, 1000));
+      if (await waitForShutdownOrTimeout(Math.min(CONFIG.ERROR_COOLDOWN_MS, 1000))) {
+        return { stopped: false, remaining, interrupted: true };
+      }
     }
   }
 
@@ -1031,6 +1126,7 @@ async function main() {
   if (args.status) {
     const rows = [];
     for (const user of users) {
+      if (shutdownRequested) return;
       let state;
       try {
         state = await checkToken(user, args.verbose);
@@ -1038,6 +1134,7 @@ async function main() {
         runLog(user.name, error.message, "error");
         continue;
       }
+      if (shutdownRequested) return;
 
       let rank = null;
       let rankError = null;
@@ -1101,6 +1198,7 @@ async function main() {
   let allUsersExhausted = true;
   const failedUsers = new Set();
   for (let index = 0; index < users.length; index++) {
+    if (shutdownRequested) break;
     const user = users[index];
     if (dailyStageStops.get(user.name) === timestamp()) {
       runLog(user.name, `daily stage limit ${args.stage} already reached; resuming tomorrow`, "info");
@@ -1108,21 +1206,26 @@ async function main() {
     }
     try {
       const result = await playUserResumable(user, args);
+      if (result.interrupted || shutdownRequested) break;
       if (result.dailyStageLimitReached) {
         markDailyStageStop(user.name, dailyStageStops);
       }
       if (result.stopped) failedUsers.add(user.name);
       if (result.remaining > 0 && !result.dailyStageLimitReached) allUsersExhausted = false;
     } catch (error) {
+      if (shutdownRequested) break;
       runLog(user.name, `fatal error: ${error.message}`, "error");
       failedUsers.add(user.name);
       allUsersExhausted = false;
     }
     if (index < users.length - 1) {
-      await sleep(randomBetween(CONFIG.USER_SWITCH_DELAY_MIN_MS, CONFIG.USER_SWITCH_DELAY_MAX_MS));
+      if (await waitForShutdownOrTimeout(randomBetween(CONFIG.USER_SWITCH_DELAY_MIN_MS, CONFIG.USER_SWITCH_DELAY_MAX_MS))) {
+        break;
+      }
     }
   }
 
+  if (shutdownRequested) return;
   if (args.check) return;
   if (!args.watch) return;
 
@@ -1140,6 +1243,7 @@ async function main() {
         ? "زمان تا روز بعد و بررسی بلیت روزانه"
         : "زمان تا بررسی مجدد";
     await watchCountdown(target, countdownMessage);
+    if (shutdownRequested) return;
     const usersToRun = recovering
       ? users.filter((user) => failedUsers.has(user.name))
       : users.filter((user) => dailyStageStops.get(user.name) !== timestamp());
@@ -1147,14 +1251,17 @@ async function main() {
     allUsersExhausted = true;
     runLog(null, recovering ? "resuming interrupted users" : "rechecking users", "info", "watch");
     for (const user of usersToRun) {
+      if (shutdownRequested) return;
       try {
         const result = await playUserResumable(user, { ...args, maxStages: 0 });
+        if (result.interrupted || shutdownRequested) return;
         if (result.dailyStageLimitReached) {
           markDailyStageStop(user.name, dailyStageStops);
         }
         if (result.stopped) failedUsers.add(user.name);
         if (result.remaining > 0 && !result.dailyStageLimitReached) allUsersExhausted = false;
       } catch (error) {
+        if (shutdownRequested) return;
         runLog(user.name, `watch error: ${error.message}`, "warn");
         failedUsers.add(user.name);
         allUsersExhausted = false;
@@ -1164,5 +1271,6 @@ async function main() {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  process.on("SIGINT", requestGracefulShutdown);
   await main();
 }
