@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { classifyStageLimit, resolveLearnAnswer, shouldPauseAfterStage } from "../bot.mjs";
+import {
+  classifyStageLimit,
+  resolveLearnAnswer,
+  selectedUsers,
+  shouldPauseAfterStage,
+} from "../bot.mjs";
 
 test("left and right are the only valid game answers", () => {
   const valid = new Set(["left", "right"]);
@@ -28,6 +33,29 @@ test("random answer remains the fallback when vision is unavailable", () => {
     resolveLearnAnswer(null, null, () => 0.9),
     { answer: "right", source: "random" }
   );
+});
+
+test("user selection accepts comma-separated exact and prefix wildcard names", () => {
+  const users = [
+    { name: "nabi" },
+    { name: "naji" },
+    { name: "baba" },
+    { name: "other" },
+  ];
+  assert.deepEqual(
+    selectedUsers({ user: "na*,ba*" }, users).map((user) => user.name),
+    ["nabi", "naji", "baba"]
+  );
+  assert.deepEqual(
+    selectedUsers({ user: "nabi,ba*" }, users).map((user) => user.name),
+    ["nabi", "baba"]
+  );
+});
+
+test("user selection reports unknown or unsupported wildcard patterns", () => {
+  const users = [{ name: "nabi" }];
+  assert.throws(() => selectedUsers({ user: "missing*" }, users), /Unknown user/);
+  assert.throws(() => selectedUsers({ user: "na*bi" }, users), /only a trailing \*/);
 });
 
 test("stage limit is disabled when omitted and stops after the target stage", () => {

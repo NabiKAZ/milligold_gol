@@ -400,7 +400,7 @@ function parseArgs(argv) {
     .scriptName("bot")
     .usage("$0 [options]\n\nAutomate MilliCampaign Gol Ya Pooch using configured accounts.")
     .parserConfiguration({ "short-option-groups": false })
-    .option("user", { alias: "u", type: "string", describe: "User name or comma-separated names" })
+    .option("user", { alias: "u", type: "string", describe: "User name(s), comma-separated; trailing * matches a name prefix" })
     .option("list-users", { alias: "lu", type: "boolean", default: false, describe: "List configured users" })
     .option("check", { alias: "ck", type: "boolean", default: false, describe: "Check account state only" })
     .option("stats", { alias: "st", type: "boolean", default: false, describe: "Print saved statistics" })
@@ -765,12 +765,18 @@ async function getLeaderboardRank(user, verbose) {
   return rank;
 }
 
-function selectedUsers(args) {
-  if (!args.user) return USERS;
+export function selectedUsers(args, configuredUsers = USERS) {
+  if (!args.user) return configuredUsers;
   const names = args.user.split(",").map((s) => s.trim()).filter(Boolean);
-  if (names.includes("all")) return USERS;
-  const found = USERS.filter((u) => names.includes(u.name));
-  const missing = names.filter((name) => !USERS.some((u) => u.name === name));
+  if (names.includes("all")) return configuredUsers;
+  const invalidPatterns = names.filter((name) => name.includes("*") && !/^[^*]+\*$/.test(name));
+  if (invalidPatterns.length) {
+    throw new Error(`Invalid user pattern(s): ${invalidPatterns.join(", ")} (only a trailing * is supported)`);
+  }
+  const matches = (user, name) =>
+    name.endsWith("*") ? user.name.startsWith(name.slice(0, -1)) : user.name === name;
+  const found = configuredUsers.filter((user) => names.some((name) => matches(user, name)));
+  const missing = names.filter((name) => !configuredUsers.some((user) => matches(user, name)));
   if (missing.length) throw new Error(`Unknown user(s): ${missing.join(", ")}`);
   if (!found.length) throw new Error("No users selected");
   return found;
