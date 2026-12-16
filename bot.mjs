@@ -425,7 +425,7 @@ function parseArgs(argv) {
       default: 0,
       describe: "Stop each account for today after completing this stage (0 = disabled)",
     })
-    .option("round-delay", {
+    .option("round-gap", {
       type: "number",
       default: CONFIG.ROUND_GAP_SECONDS,
       describe: "Countdown seconds between completed rounds",
@@ -444,8 +444,8 @@ function parseArgs(argv) {
       if (!Number.isSafeInteger(args.stage) || args.stage < 0) {
         throw new Error("--stage must be a non-negative integer.");
       }
-      if (!Number.isSafeInteger(args.roundDelay) || args.roundDelay < 0 || args.roundDelay > 3600) {
-        throw new Error("--round-delay must be an integer from 0 to 3600.");
+      if (!Number.isSafeInteger(args.roundGap) || args.roundGap < 0 || args.roundGap > 3600) {
+        throw new Error("--round-gap must be an integer from 0 to 3600.");
       }
       if (!Number.isSafeInteger(args.turnGap) || args.turnGap < 0 || args.turnGap > 3600) {
         throw new Error("--turn-gap must be an integer from 0 to 3600.");
@@ -1090,8 +1090,8 @@ async function playUser(user, args) {
       state = await checkToken(user, args.verbose);
       if (state.remaining_chance <= 0) break;
 
-      runLog(user.name, `round ${roundsCompleted} complete; next round in ${args.roundDelay}s`, "warn");
-      await roundCountdown(user.name, args.roundDelay);
+      runLog(user.name, `round ${roundsCompleted} complete; next round in ${args.roundGap}s`, "warn");
+      await roundCountdown(user.name, args.roundGap);
     }
   }
 
