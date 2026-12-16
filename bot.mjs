@@ -430,6 +430,11 @@ function parseArgs(argv) {
       default: CONFIG.ROUND_GAP_SECONDS,
       describe: "Countdown seconds between completed rounds",
     })
+    .option("turn-gap", {
+      type: "number",
+      default: CONFIG.TURN_GAP_SECONDS,
+      describe: "Delay seconds between turns in the same round",
+    })
     .option("watch", { alias: "w", type: "boolean", default: true, describe: "Keep polling (default)" })
     .option("verbose", { alias: "v", type: "boolean", default: false, describe: "Save detailed API logs" })
     .check((args) => {
@@ -441,6 +446,9 @@ function parseArgs(argv) {
       }
       if (!Number.isSafeInteger(args.roundDelay) || args.roundDelay < 0 || args.roundDelay > 3600) {
         throw new Error("--round-delay must be an integer from 0 to 3600.");
+      }
+      if (!Number.isSafeInteger(args.turnGap) || args.turnGap < 0 || args.turnGap > 3600) {
+        throw new Error("--turn-gap must be an integer from 0 to 3600.");
       }
       return true;
     })
@@ -1072,7 +1080,7 @@ async function playUser(user, args) {
     if (result.has_next) {
       const maxReached = args.maxStages > 0 && stagesPlayed >= args.maxStages;
       if (!maxReached) {
-        await turnCountdown(user.name, CONFIG.TURN_GAP_SECONDS);
+        await turnCountdown(user.name, args.turnGap);
       }
     } else {
       roundsCompleted++;
@@ -1082,8 +1090,8 @@ async function playUser(user, args) {
       state = await checkToken(user, args.verbose);
       if (state.remaining_chance <= 0) break;
 
-      runLog(user.name, `round ${roundsCompleted} complete; next round in ${CONFIG.ROUND_GAP_SECONDS}s`, "warn");
-      await roundCountdown(user.name, CONFIG.ROUND_GAP_SECONDS);
+      runLog(user.name, `round ${roundsCompleted} complete; next round in ${args.roundDelay}s`, "warn");
+      await roundCountdown(user.name, args.roundDelay);
     }
   }
 
