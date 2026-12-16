@@ -395,7 +395,7 @@ export class AnswerMemory {
 
 const answerMemory = new AnswerMemory(ANSWERS_FILE);
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   return yargs(argv)
     .scriptName("bot")
     .usage("$0 [options]\n\nAutomate MilliCampaign Gol Ya Pooch using configured accounts.")
@@ -435,6 +435,16 @@ function parseArgs(argv) {
       default: CONFIG.TURN_GAP_SECONDS,
       describe: "Delay seconds between turns in the same round",
     })
+    .option("stage-delay-min-ms", {
+      type: "number",
+      default: CONFIG.STAGE_DELAY_MIN_MS,
+      describe: "Minimum delay in milliseconds before submitting an answer",
+    })
+    .option("stage-delay-max-ms", {
+      type: "number",
+      default: CONFIG.STAGE_DELAY_MAX_MS,
+      describe: "Maximum delay in milliseconds before submitting an answer",
+    })
     .option("watch", { alias: "w", type: "boolean", default: true, describe: "Keep polling (default)" })
     .option("verbose", { alias: "v", type: "boolean", default: false, describe: "Save detailed API logs" })
     .check((args) => {
@@ -449,6 +459,15 @@ function parseArgs(argv) {
       }
       if (!Number.isSafeInteger(args.turnGap) || args.turnGap < 0 || args.turnGap > 3600) {
         throw new Error("--turn-gap must be an integer from 0 to 3600.");
+      }
+      if (!Number.isSafeInteger(args.stageDelayMinMs) || args.stageDelayMinMs < 0 || args.stageDelayMinMs > 3_600_000) {
+        throw new Error("--stage-delay-min-ms must be an integer from 0 to 3600000.");
+      }
+      if (!Number.isSafeInteger(args.stageDelayMaxMs) || args.stageDelayMaxMs < 0 || args.stageDelayMaxMs > 3_600_000) {
+        throw new Error("--stage-delay-max-ms must be an integer from 0 to 3600000.");
+      }
+      if (args.stageDelayMinMs > args.stageDelayMaxMs) {
+        throw new Error("--stage-delay-min-ms must not exceed --stage-delay-max-ms.");
       }
       return true;
     })
@@ -980,7 +999,7 @@ async function playUser(user, args) {
     } else answer = Math.random() < 0.5 ? "left" : "right";
 
     await discardTemporaryVideo(temporaryVideoDirectory, user.name);
-    await sleep(randomBetween(CONFIG.STAGE_DELAY_MIN_MS, CONFIG.STAGE_DELAY_MAX_MS));
+    await sleep(randomBetween(args.stageDelayMinMs, args.stageDelayMaxMs));
     let answerJson;
     try {
       answerJson = await apiPost(user, "gypp-check-answer", {

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { CONFIG } from "../config.mjs";
 import {
   classifyStageLimit,
+  parseArgs,
   resolveLearnAnswer,
   selectedUsers,
   shouldPauseAfterStage,
@@ -33,6 +35,24 @@ test("random answer remains the fallback when vision is unavailable", () => {
     resolveLearnAnswer(null, null, () => 0.9),
     { answer: "right", source: "random" }
   );
+});
+
+test("stage delay options default from config and accept a valid custom range", () => {
+  const defaults = parseArgs([]);
+  assert.equal(defaults.stageDelayMinMs, CONFIG.STAGE_DELAY_MIN_MS);
+  assert.equal(defaults.stageDelayMaxMs, CONFIG.STAGE_DELAY_MAX_MS);
+
+  const custom = parseArgs(["--stage-delay-min-ms", "0", "--stage-delay-max-ms", "250"]);
+  assert.equal(custom.stageDelayMinMs, 0);
+  assert.equal(custom.stageDelayMaxMs, 250);
+});
+
+test("stage delay options reject invalid ranges", () => {
+  assert.throws(
+    () => parseArgs(["--stage-delay-min-ms", "300", "--stage-delay-max-ms", "200"]),
+    /must not exceed/
+  );
+  assert.throws(() => parseArgs(["--stage-delay-min-ms", "-1"]), /must be an integer/);
 });
 
 test("user selection accepts comma-separated exact and prefix wildcard names", () => {
