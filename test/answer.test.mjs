@@ -3,6 +3,8 @@ import test from "node:test";
 import { CONFIG } from "../config.mjs";
 import {
   classifyStageLimit,
+  maskAccountName,
+  maskMobileNumber,
   parseArgs,
   resolveLearnAnswer,
   selectedUsers,
@@ -53,6 +55,21 @@ test("stage delay options reject invalid ranges", () => {
     /must not exceed/
   );
   assert.throws(() => parseArgs(["--stage-delay-min-ms", "-1"]), /must be an integer/);
+});
+
+test("status masking keeps two account characters and three mobile digits visible", () => {
+  assert.equal(maskAccountName("husein"), "hu***n");
+  assert.equal(maskAccountName("abcd"), "ab*d");
+  assert.equal(maskAccountName("abc"), "abc");
+  assert.equal(maskAccountName("ab"), "ab");
+  assert.equal(maskMobileNumber("09123456789"), "091********");
+  assert.equal(maskMobileNumber("+98 (912) 345-6789"), "989*********");
+  assert.equal(maskMobileNumber("123"), "123");
+});
+
+test("status masking is an explicit CLI option", () => {
+  assert.equal(parseArgs([]).mask, false);
+  assert.equal(parseArgs(["--mask"]).mask, true);
 });
 
 test("user selection accepts comma-separated exact and prefix wildcard names", () => {

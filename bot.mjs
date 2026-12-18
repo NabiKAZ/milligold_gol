@@ -405,6 +405,11 @@ export function parseArgs(argv) {
     .option("check", { alias: "ck", type: "boolean", default: false, describe: "Check account state only" })
     .option("stats", { alias: "st", type: "boolean", default: false, describe: "Print saved statistics" })
     .option("status", { alias: "s", type: "boolean", default: false, describe: "Print account state and local statistics" })
+    .option("mask", {
+      type: "boolean",
+      default: false,
+      describe: "Mask account names and mobile numbers in the status table",
+    })
     .option("claim-daily", { type: "boolean", default: true, describe: "Automatically claim daily tickets (default)" })
     .option("dry-run", { alias: "dr", type: "boolean", default: false, describe: "Get a video but do not submit an answer" })
     .option("no-save-videos", {
@@ -807,6 +812,18 @@ export function selectedUsers(args, configuredUsers = USERS) {
   if (missing.length) throw new Error(`Unknown user(s): ${missing.join(", ")}`);
   if (!found.length) throw new Error("No users selected");
   return found;
+}
+
+export function maskAccountName(name) {
+  const characters = Array.from(String(name));
+  return characters.length <= 2
+    ? characters.join("")
+    : `${characters.slice(0, 2).join("")}${"*".repeat(Math.max(0, characters.length - 3))}${characters.at(-1)}`;
+}
+
+export function maskMobileNumber(mobile) {
+  const digits = String(mobile).replace(/\D/g, "");
+  return digits.length <= 3 ? digits : `${digits.slice(0, 3)}${"*".repeat(digits.length - 3)}`;
 }
 
 function printUsers() {
@@ -1228,6 +1245,17 @@ async function main() {
 
       rows.push({
         name: user.name,
+        mobile:
+          state.mobile ??
+          state.phone ??
+          state.phone_number ??
+          state.mobile_number ??
+          state.user_mobile ??
+          state.user?.mobile ??
+          state.user?.phone ??
+          user.mobile ??
+          user.phone ??
+          null,
         chance: state.remaining_chance,
         score: state.score,
         rank: rank,
@@ -1249,27 +1277,37 @@ async function main() {
 
     const table = new Table({
       head: [
+        chalk.bold.cyan("ردیف"),
         chalk.bold.cyan("حساب"),
+        chalk.bold.cyan("موبایل"),
         chalk.bold.cyan("شانس"),
         chalk.bold.cyan("امتیاز"),
         chalk.bold.cyan("رتبه"),
       ],
-      colWidths: [20, 8, 10, 12],
+      colWidths: [7, 18, 16, 8, 10, 12],
       style: { head: ["cyan"], border: ["gray"] },
     });
 
-    for (const row of rows) {
+    rows.forEach((row, index) => {
       const rankDisplay =
         row.rank !== null
           ? chalk.bold.bgHex("#F6C453").black(` #${row.rank} `)
           : chalk.bold.gray(row.rankError ? "خطا" : "بدون رتبه");
+      const accountName = args.mask ? maskAccountName(row.name) : row.name;
+      const mobile = row.mobile == null
+        ? "—"
+        : args.mask
+          ? maskMobileNumber(row.mobile)
+          : String(row.mobile);
       table.push([
-        chalk.bold(row.name),
+        chalk.gray(String(index + 1)),
+        chalk.bold(accountName),
+        chalk.bold.hex("#55DDE0")(mobile),
         chalk.bold.yellow(String(row.chance)),
         chalk.bold.green(String(row.score)),
         rankDisplay,
       ]);
-    }
+    });
 
     console.log(table.toString());
     return;
