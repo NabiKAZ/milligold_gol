@@ -39,6 +39,7 @@ const FILE_LOCK_OPTIONS = {
 const fileLockQueues = new Map();
 let shutdownRequested = false;
 let activeHand = false;
+const currentRunLogFiles = new Map();
 const shutdownWaiters = new Set();
 const LEVEL_STYLE = {
   info: chalk.bold.cyan("[INFO] "),
@@ -548,16 +549,18 @@ function stripAnsi(value) {
   return String(value).replace(/\u001B\[[0-9;]*m/g, "");
 }
 
-function runLog(userName, message, level = "info", scope = "user") {
-  ensureDir(RUN_LOG_DIR);
+export function runLog(userName, message, level = "info", scope = "user", logDir = RUN_LOG_DIR) {
+  ensureDir(logDir);
+  if (!currentRunLogFiles.has(logDir)) {
+    currentRunLogFiles.set(logDir, path.join(logDir, `${logFileTimestamp()}__gol__run.log`));
+  }
   const tag = scope === "watch"
     ? chalk.bold.magenta("[WATCH]")
     : scope === "system"
       ? chalk.bold.magenta("[SYSTEM]")
       : chalk.bold.cyan(`[${userName}]`);
   const line = `${chalk.gray(formatLogTimestamp())} ${LEVEL_STYLE[level] || LEVEL_STYLE.info} ${tag} ${message}`;
-  const file = path.join(RUN_LOG_DIR, `${logFileTimestamp()}__gol__run.log`);
-  fs.appendFileSync(file, `${stripAnsi(line)}\n`, "utf8");
+  fs.appendFileSync(currentRunLogFiles.get(logDir), `${stripAnsi(line)}\n`, "utf8");
   console.log(line);
 }
 
